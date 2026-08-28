@@ -1,0 +1,523 @@
+.\" Manpage for fswalk.
+.TH FSWALK 1 "2026-08-27" "fswalk 1.0" "User Commands"
+.
+.SH NAME
+fswalk \- parallel filesystem walk, manifest, disk usage, and bulk metadata management
+.
+.SH SYNOPSIS
+.B fswalk
+.I command
+.RI [ options ]
+.RI [ arguments ]
+.PP
+.B fswalk scan
+.IR PATH ...
+.B \-o
+.I MANIFEST
+.RI [ options ]
+.br
+.B fswalk du
+.IR MANIFEST ...
+.RI [ options ]
+.br
+.B fswalk ids
+.IR MANIFEST ...
+.br
+.B fswalk xattrs
+.IR MANIFEST ...
+.RI [ options ]
+.br
+.B fswalk verify
+.IR MANIFEST ...
+.RI [ options ]
+.br
+.B fswalk restore
+.IR MANIFEST ...
+.RI [ options ]
+.br
+.B fswalk modperms
+.IR PATH ...
+.RI [ options ]
+.br
+.B fswalk errors
+.I ERRORFILE
+.
+.SH DESCRIPTION
+.B fswalk
+walks a directory tree in parallel and records every entry's metadata into a
+.IR manifest ,
+a plain NUL\-delimited text stream. Other subcommands read that manifest to
+report disk usage, summarise ownership, list extended attributes, detect
+drift, or reapply the recorded state to the filesystem.
+.PP
+It is a single Python file depending only on the standard library, and runs
+under any Python 3.6 or newer.
+.PP
+\fBstat\fR(2) is I/O\-bound rather than CPU\-bound, so worker threads give a large speedup on
+network and parallel filesystems where each call is a round trip to a metadata
+server.
+.PP
+The walk is written to survive real multi\-user filesystems. Unreadable
+directories, dangling symlinks, symlink loops, filenames that are not valid
+UTF\-8, files owned by deleted accounts, and files that vanish mid\-walk are all
+handled without aborting the scan.
+.
+.SH COMMANDS
+.
+.SS scan
+.B fswalk scan
+.IR PATH ...
+.B \-o
+.I MANIFEST
+.PP
+Walk the given paths and write a manifest.
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fIFILE\fR
+Manifest to write.
+.B \-
+writes to standard output. Default
+.IR manifest.mf .
+.TP
+\fB\-j\fR, \fB\-\-jobs\fR \fIN\fR
+Worker threads. Default 8.
+.TP
+\fB\-x\fR, \fB\-\-exclude\fR \fISUBSTRING\fR
+Skip directories whose path contains
+.IR SUBSTRING .
+May be repeated.
+.TP
+.B \-\-xdev
+Do not cross filesystem boundaries.
+.TP
+.B \-\-xattrs
+Also capture extended attributes and POSIX ACLs. Costs two extra syscalls per
+entry.
+.TP
+.BI \-\-done\-file " FILE"
+Record completed directories, enabling
+.BR \-\-resume .
+.TP
+.BI \-\-error\-file " FILE"
+Write errors here instead of standard error.
+.TP
+.B \-\-resume
+Append to an existing manifest, skipping directories listed in the done file.
+.TP
+.BR \-q ", " \-\-quiet
+Suppress progress output.
+.TP
+.B \-\-strict
+Exit nonzero if any errors occurred.
+.
+.SS du
+.B fswalk du
+.IR MANIFEST ...
+.PP
+Roll a manifest up into per\-directory totals. Output is tab\-separated:
+allocated size, apparent size, subtree file count, own file count, path.
+.PP
+Allocated size is
+.RB ( st_blocks
+\(mu 512) and matches
+.BR du (1)
+exactly, including directory inodes. Apparent size is
+.B st_size
+and matches
+.BR "du \-\-apparent\-size" .
+Hardlinked content is counted once by default.
+.TP
+\fB\-d\fR, \fB\-\-depth\fR \fIN\fR
+Maximum depth to print, relative to the manifest root.
+.TP
+.BR \-H ", " \-\-human
+Human\-readable sizes.
+.TP
+.BR \-S ", " \-\-sort
+Sort by size, largest first.
+.TP
+.BI \-\-min\-size " BYTES"
+Hide directories smaller than this.
+.TP
+.BI \-\-user " UID"
+Only count files owned by this numeric uid.
+.TP
+.B \-\-count\-links
+Count each hardlink separately, as
+.B du \-l
+does, instead of counting the content once.
+.
+.SS ids
+.B fswalk ids
+.IR MANIFEST ...
+.PP
+Summarise allocated size and file count by uid and gid. IDs with no entry in
+.BR passwd (5)
+or
+.BR group (5)
+are marked
+.B <ORPHANED>
+and totalled separately. Useful before any migration that would resolve
+ownership by name rather than by number.
+.
+.SS xattrs
+.B fswalk xattrs
+.IR MANIFEST ...
+.PP
+List extended attributes from a manifest captured with
+.BR \-\-xattrs .
+POSIX ACLs are decoded into
+.BR getfacl (1)\-style
+text. Other values print as text when printable UTF\-8, otherwise base64 with a
+.B b64:
+prefix.
+.TP
+.BI \-\-name " SUBSTRING"
+Only attributes whose name contains this substring.
+.TP
+.BI \-\-path " SUBSTRING"
+Only paths containing this substring.
+.TP
+.B \-\-files\-only
+Print only the paths that carry any extended attribute.
+.TP
+.B \-\-summary
+Count files per attribute name instead of listing individual attributes.
+.TP
+.B \-\-base64
+Always base64 values instead of decoding ACLs and text.
+.
+.SS verify
+.B fswalk verify
+.IR MANIFEST ...
+.PP
+Compare the live filesystem against a manifest and print every entry whose
+ownership, mode, or timestamps differ. Changes nothing. Accepts the same
+selection options as
+.BR restore .
+.
+.SS restore
+.B fswalk restore
+.IR MANIFEST ...
+.PP
+Reapply uid, gid, mode (including setuid, setgid and sticky bits), mtime and
+atime from a manifest.
+.PP
+Directories are applied deepest\-first, so a restrictive parent mode is never
+applied before its children have been touched. Only directory records are
+buffered, so memory use is proportional to the number of directories rather
+than the number of files.
+.TP
+.BR \-n ", " \-\-dry\-run
+Report what would change without changing it.
+.TP
+.BR \-v ", " \-\-verbose
+Print every change.
+.TP
+.BI \-\-root " OLD=NEW"
+Rewrite the path prefix
+.I OLD
+to
+.IR NEW ,
+and restrict the operation to entries under
+.IR OLD .
+This is what you want when only part of a scanned tree has been copied
+elsewhere: a manifest of
+.I /data/tree
+can be applied to a copy of
+.I /data/tree/dir1/dir2
+with
+.BR "\-\-root /data/tree/dir1/dir2=/scratch/dir2" .
+.TP
+.BI \-\-subtree " PATH" "\fR, \fP" \-\-base " PATH"
+Only apply entries at or under
+.IR PATH ,
+without rewriting anything. Repeatable. Both this and
+.B \-\-root
+are matched against the paths as they appear in the manifest, before any
+rewriting, so selection always uses the paths as scanned.
+.IP
+Entries excluded this way are reported as
+.I outside scope
+in the summary. If every entry is filtered out and none were merely missing, a
+warning is printed rather than reporting a successful no\-op.
+.TP
+.B \-\-strict\-missing
+Exit nonzero if any manifest entry does not exist on disk. Without it, missing
+entries are counted and skipped but do not affect exit status, since that is
+the normal case when only part of a tree has been copied.
+.TP
+.B \-\-xattrs
+Also restore extended attributes recorded by
+.BR "scan \-\-xattrs" .
+.TP
+.B \-\-no\-owner
+Do not restore uid and gid.
+.TP
+.B \-\-no\-mode
+Do not restore permission bits.
+.TP
+.B \-\-no\-times
+Do not restore mtime and atime.
+.TP
+.B \-\-report\-missing
+List manifest entries that no longer exist on disk.
+.TP
+\fB\-j\fR, \fB\-\-jobs\fR \fIN\fR
+Worker threads. Default 8.
+.
+.SS modperms
+.B fswalk modperms
+.IR PATH ...
+.PP
+Change ownership and permissions across a live tree.
+.PP
+Before changing anything,
+.B modperms
+walks the tree and writes a pre\-image manifest, so any run can be undone with
+.BR "fswalk restore" .
+.TP
+.BI \-\-owner " USER" [: GROUP ]
+New owner. Accepts names or numeric IDs, in any of
+.IR user ,
+.IR user : group ,
+.RI : group ,
+.IR user :
+(the user's primary group, as
+.BR chown (1)
+does), or
+.IR uid : gid .
+.TP
+.BI \-\-mode " SPEC"
+Mode for all entries. Octal
+.RI ( 0644 ", " 2755 )
+or chmod symbolic
+.RI ( g+w ", " o\-rwx ", " u=rwx,go=rx ", " a+rX ).
+.TP
+.BI \-\-file\-mode " SPEC"
+Mode for non\-directories only.
+.TP
+.BI \-\-dir\-mode " SPEC"
+Mode for directories only.
+.TP
+.BI \-\-umask " OCTAL"
+Clear these bits from each entry's existing mode, rather than overwriting it.
+.TP
+.BI \-\-type " f|d|l"
+Only touch entries of this type.
+.TP
+.BI \-\-backup " FILE"
+Write the pre\-image manifest here. Default
+.IR fswalk\-preimage\-<timestamp>.mf .
+.TP
+.B \-\-no\-backup
+Do not keep a pre\-image manifest. The change becomes irreversible.
+.TP
+.BR \-n ", " \-\-dry\-run
+Report what would change without changing it.
+.TP
+.BR \-v ", " \-\-verbose
+Print every change.
+.TP
+\fB\-x\fR, \fB\-\-exclude\fR \fISUBSTRING\fR
+Skip directories whose path contains this substring.
+.TP
+.B \-\-xdev
+Do not cross filesystem boundaries.
+.TP
+\fB\-j\fR, \fB\-\-jobs\fR \fIN\fR
+Worker threads. Default 8.
+.
+.SS errors
+.B fswalk errors
+.I ERRORFILE
+.PP
+Dump the error file written by
+.BR "scan \-\-error\-file" .
+.
+.SH MANIFEST FORMAT
+Records are NUL\-terminated with tab\-separated fields and the path last:
+.PP
+.RS 4
+.nf
+type  uid  gid  mode  nlink  size  blocks  mtime  atime  dev  ino  path
+.fi
+.RE
+.PP
+.I type
+is
+.B f
+for a regular file,
+.B d
+directory,
+.B l
+symlink, or
+.B o
+for anything else.
+.I mode
+is octal permission bits including setuid, setgid and sticky.
+.I size
+is apparent size in bytes;
+.I blocks
+is allocated size in bytes.
+.I mtime
+and
+.I atime
+are integer nanoseconds.
+.I dev
+and
+.I ino
+allow hardlink detection.
+.PP
+With
+.BR \-\-xattrs ,
+extended attributes get their own records:
+.PP
+.RS 4
+.nf
+x  base64(name)  base64(value)  path
+.fi
+.RE
+.PP
+The path is the last field because filenames may legally contain spaces, tabs
+and newlines; splitting on the first N tabs leaves everything after them as the
+path. Paths are written as raw bytes, so filenames that are not valid UTF\-8
+round trip exactly.
+.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+Errors occurred during the operation, or entries were missing under
+.BR \-\-strict\-missing .
+.TP
+.B 2
+Invalid arguments, or a refused operation such as an unsafe directory mode.
+.
+.SH EXAMPLES
+Scan a tree with 32 threads and a resumable done file:
+.PP
+.RS 4
+.nf
+fswalk scan /data/projects \-o projects.mf \-\-done\-file projects.done \-j 32
+.fi
+.RE
+.PP
+Show the ten largest second\-level directories:
+.PP
+.RS 4
+.nf
+fswalk du projects.mf \-H \-S \-d 2 | head
+.fi
+.RE
+.PP
+Find how much data is owned by accounts that no longer exist:
+.PP
+.RS 4
+.nf
+fswalk ids projects.mf
+.fi
+.RE
+.PP
+Stream a manifest straight into a parallel compressor:
+.PP
+.RS 4
+.nf
+fswalk scan /data \-o \- | pigz > data.mf.gz
+.fi
+.RE
+.PP
+Check whether a tree still matches a manifest taken earlier:
+.PP
+.RS 4
+.nf
+fswalk verify projects.mf \-\-report\-missing
+.fi
+.RE
+.PP
+Restore metadata after the data has been moved to a new mount:
+.PP
+.RS 4
+.nf
+fswalk restore projects.mf \-\-root /old/projects=/new/projects \-\-xattrs
+.fi
+.RE
+.PP
+Apply only one subtree of a manifest, in place:
+.PP
+.RS 4
+.nf
+fswalk restore projects.mf \-\-base /data/projects/dir1/dir2
+.fi
+.RE
+.PP
+Apply a manifest of a whole tree to a copy of just one of its subdirectories,
+treating absent files as an error:
+.PP
+.RS 4
+.nf
+fswalk restore projects.mf \-\-root /data/projects/dir1/dir2=/scratch/dir2 \\
+       \-\-report\-missing \-\-strict\-missing
+.fi
+.RE
+.PP
+Set group\-writable directories and non\-executable files, safely:
+.PP
+.RS 4
+.nf
+fswalk modperms \-\-file\-mode 0644 \-\-dir\-mode 2775 /data/proj \-n
+fswalk modperms \-\-file\-mode 0644 \-\-dir\-mode 2775 /data/proj
+.fi
+.RE
+.PP
+Undo that change:
+.PP
+.RS 4
+.nf
+fswalk restore fswalk\-preimage\-1756304812.mf
+.fi
+.RE
+.
+.SH CAVEATS
+A bare octal
+.B \-\-mode
+with no execute bits is refused, because applying it to directories would strip
+traversal permission and orphan the subtree. Use
+.B \-\-file\-mode
+and
+.BR \-\-dir\-mode ,
+a symbolic mode using
+.BR X ,
+or
+.BR \-\-umask .
+.PP
+Setting ownership to another user requires root.
+.B restore
+and
+.B modperms
+warn rather than failing silently partway through.
+.PP
+Permission bits cannot be set on symlinks; Linux has no
+.BR lchmod (3).
+Ownership can be, and is, using
+.BR lchown (2)
+semantics.
+.PP
+.B restore
+reapplies metadata to files that already exist. It does not create files,
+recreate symlinks, or restore file contents.
+.PP
+A high thread count against a shared metadata server is a substantial load. On
+a busy production filesystem, consult whoever administers it before pointing
+many threads at a large tree.
+.
+.SH SEE ALSO
+.BR du (1),
+.BR chmod (1),
+.BR chown (1),
+.BR getfacl (1),
+.BR find (1),
+.BR stat (2),
+.BR listxattr (2),
+.BR acl (5)
