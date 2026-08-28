@@ -60,6 +60,10 @@ FLD_SEP = b"\t"
 NFIELDS = 12
 XFIELDS = 4
 
+# First record of a done file that carries manifest offsets. Older done files
+# have no such marker and hold bare paths.
+DONE_MAGIC = b"#fswalk-done-2"
+
 Rec = collections.namedtuple(
     "Rec", "typ uid gid mode nlink size blocks mtime atime dev ino path"
 )
@@ -74,12 +78,15 @@ XRec = collections.namedtuple("XRec", "name value path")
 class Writer(object):
     """Serialises output from the worker threads onto one stream."""
 
-    def __init__(self, stream, done_stream, err_stream):
+    def __init__(self, stream, done_stream, err_stream, base_offset=0,
+                 done_offsets=True):
         self.stream = stream
         self.done_stream = done_stream
         self.err_stream = err_stream
         self.q = queue.Queue(maxsize=512)
         self.bytes_written = 0
+        self.base_offset = base_offset
+        self.done_offsets = done_offsets
         self.thread = threading.Thread(target=self._run)
         self.thread.daemon = True
         self.thread.start()
@@ -99,6 +106,18 @@ class Writer(object):
                     self.stream.write(records)
                     self.bytes_written += len(records)
                 if done_path is not None and self.done_stream is not None:
+                    # Write-ahead ordering: the manifest reaches the OS before
+                    # the directory is admitted to be finished. The done file
+                    # may then lag the manifest after a crash, which costs a
+                    # rescan, but it can never lead it, which would cost the
+                    # records themselves. The offset records how long the
+                    # manifest was once this directory was in it, so --resume
+                    # can cut the interrupted run's tail back off.
+                    self.stream.flush()
+                    if self.done_offsets:
+                        done_path = b"%d\t%s" % (
+                            self.base_offset + self.bytes_written, done_path
+                        )
                     self.done_stream.write(done_path + REC_SEP)
                 for msg in errors:
                     self.err_stream.write(msg)
@@ -244,25 +263,49 @@ class Scanner(object):
             return
 
         nfiles = 0
+        complete = True
         try:
             for entry in it:
                 if self.stop:
+                    complete = False
                     break
                 epath = os.fsencode(entry.path)
-                try:
-                    st = entry.stat(follow_symlinks=False)
-                except OSError as e:
-                    if e.errno not in (errno.ENOENT, errno.ESTALE):
-                        errs.append(
-                            b"%s\tstat: %s\n" % (epath, os.strerror(e.errno).encode())
-                        )
-                    continue
 
-                isdir = statmod.S_ISDIR(st.st_mode)
+                # A directory that finished in an earlier pass still has to be
+                # descended - the done file records which directories
+                # completed, not the shape of the tree - but nothing inside it
+                # gets recorded again. d_type from the directory stream answers
+                # the only question left, which entries are subdirectories, so
+                # skip the stat and let --resume off paying for the whole walk
+                # a second time.
+                if already_done:
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    st, isdir = None, True
+                else:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError as e:
+                        if e.errno not in (errno.ENOENT, errno.ESTALE):
+                            errs.append(
+                                b"%s\tstat: %s\n"
+                                % (epath, os.strerror(e.errno).encode())
+                            )
+                        continue
+                    isdir = statmod.S_ISDIR(st.st_mode)
 
                 if isdir:
-                    if opts.xdev and xdev_root is not None and st.st_dev != xdev_root:
-                        continue
+                    if opts.xdev and xdev_root is not None:
+                        if st is None:  # deferred; only xdev needs it
+                            try:
+                                st = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                        if st.st_dev != xdev_root:
+                            continue
                     if self._excluded(epath):
                         continue
                     subdirs.append((epath, st, xdev_root))
@@ -275,11 +318,26 @@ class Scanner(object):
                     nfiles += 1
         except OSError as e:
             errs.append(b"%s\treaddir: %s\n" % (dpath, os.strerror(e.errno).encode()))
+            complete = False
         finally:
             try:
                 it.close()
             except Exception:
                 pass
+
+        # A directory earns its done-file entry only by being read all the way
+        # through. Marking a short read complete is what let --resume skip it
+        # for good, losing the rest of its entries along with every
+        # subdirectory below it that had not been queued yet.
+        if not complete and self.stop:
+            # Interrupted rather than broken: this directory gets walked again
+            # on --resume, so drop the partial listing instead of leaving a
+            # fragment for the next pass to append duplicates to. A readdir
+            # error is different - the walk carries on and there is no second
+            # pass, so what was read is kept.
+            out = []
+            subdirs = []
+            nfiles = 0
 
         # emit the directory entries themselves
         if not already_done:
@@ -288,7 +346,13 @@ class Scanner(object):
                 if opts.xattrs:
                     out.append(_xattr_records(epath, False))
 
-        self.writer.put(b"".join(out), dpath, errs)
+        # A directory already in the done file needs no second entry: the set
+        # is only ever read back as a membership test, so re-marking every
+        # skipped directory grew the file by the size of the walk on each pass.
+        # The trim offset is unaffected - a skipped directory writes no records,
+        # so it never advances the manifest it would be vouching for.
+        mark = dpath if complete and not already_done else None
+        self.writer.put(b"".join(out), mark, errs)
 
         with self.lock:
             self.ndirs += 1
@@ -306,16 +370,85 @@ class Scanner(object):
 
 
 def load_done(path):
-    """Load the set of already-completed directories for --resume."""
+    """Load completed directories, and how much manifest they account for.
+
+    Returns (paths, offset). The offset is how long the manifest was when the
+    last surviving done record was written, so everything past it belongs to
+    directories that never finished and are about to be walked again. A done
+    file from an older fswalk carries no offsets and yields None, which
+    suppresses the trim.
+    """
     done = set()
     if not path or not os.path.exists(path):
-        return done
+        return done, None
     with open(path, "rb") as fh:
-        buf = fh.read()
-    for chunk in buf.split(REC_SEP):
-        if chunk:
+        chunks = [c for c in fh.read().split(REC_SEP) if c]
+    if not chunks:
+        return done, None
+    versioned = chunks[0] == DONE_MAGIC
+    offset = 0
+    for chunk in chunks:
+        if chunk == DONE_MAGIC:
+            continue
+        if not versioned:
             done.add(chunk)
-    return done
+            continue
+        head, _, rest = chunk.partition(FLD_SEP)
+        try:
+            off = int(head)
+        except ValueError:
+            continue  # torn tail record; the trim below covers its records
+        done.add(rest)
+        if off > offset:
+            offset = off
+    return done, (offset if versioned else None)
+
+
+def _trim_manifest(stream, offset, name):
+    """Cut a resumed manifest back to the last directory the done file covers.
+
+    Anything past that point was written for directories that never reached the
+    done file, so the resumed walk is about to record them again. Leaving the
+    fragment in place is what made du double count after a resume.
+    """
+    try:
+        size = os.fstat(stream.fileno()).st_size
+    except OSError:
+        return
+    if offset > size:
+        sys.stderr.write(
+            "resume: warning - the done file accounts for %d bytes of manifest "
+            "but %s holds only %d. Records for directories marked complete "
+            "never reached the disk, and --resume will skip those directories. "
+            "Rerun without --resume for a complete manifest.\n"
+            % (offset, name, size)
+        )
+        return
+    if offset == size:
+        return
+    try:
+        stream.truncate(offset)
+    except OSError as e:
+        sys.stderr.write(
+            "resume: cannot trim %s: %s\n" % (name, os.strerror(e.errno))
+        )
+        return
+    sys.stderr.write(
+        "resume: trimmed %d bytes of unfinished tail from %s\n"
+        % (size - offset, name)
+    )
+
+
+def positive_jobs(value):
+    """argparse type for -j. Zero starts no workers, so the queues fill and
+    never drain: the command hangs instead of visibly doing nothing."""
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be an integer, got %r" % value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be at least 1, got %d" % n)
+    return n
 
 
 def open_out(path, append):
@@ -330,30 +463,85 @@ def cmd_scan(opts):
     opts.exclude_b = [os.fsencode(x) for x in (opts.exclude or [])]
 
     skip = set()
+    trim_to = None
     if opts.resume:
-        skip = load_done(opts.done_file)
+        if not opts.done_file:
+            sys.stderr.write(
+                "--resume needs --done-file: without one there is no record of "
+                "what finished, so the whole tree would be walked again and "
+                "appended to the existing manifest\n"
+            )
+            return 2
+        if not os.path.exists(opts.done_file):
+            sys.stderr.write(
+                "resume: no done file at %s, so nothing is skipped\n"
+                % opts.done_file
+            )
+        skip, trim_to = load_done(opts.done_file)
         if skip:
             sys.stderr.write("resume: skipping %d completed directories\n" % len(skip))
+        if skip and trim_to is None:
+            sys.stderr.write(
+                "resume: done file carries no manifest offsets (written by an "
+                "older fswalk); the unfinished tail cannot be trimmed and may "
+                "leave duplicate records\n"
+            )
 
     out = open_out(opts.output, append=opts.resume)
+    if trim_to is not None:
+        if out is sys.stdout.buffer:
+            sys.stderr.write(
+                "resume: manifest goes to stdout and cannot be trimmed; "
+                "duplicate records are possible\n"
+            )
+        else:
+            _trim_manifest(out, trim_to, opts.output)
+
+    # Offsets in the done file are absolute manifest positions, so the writer
+    # starts counting from whatever survived the trim.
+    try:
+        base_off = os.fstat(out.fileno()).st_size
+    except OSError:
+        base_off = 0
+
     done_s = None
+    done_offsets = True
     if opts.done_file:
         done_s = open(opts.done_file, "ab" if opts.resume else "wb")
+        if opts.resume and skip and trim_to is None:
+            done_offsets = False  # legacy file; keep its format uniform
+        elif os.fstat(done_s.fileno()).st_size == 0:
+            done_s.write(DONE_MAGIC + REC_SEP)
     err_s = open(opts.error_file, "ab" if opts.resume else "wb") if opts.error_file else sys.stderr.buffer
 
-    writer = Writer(out, done_s, err_s)
+    writer = Writer(out, done_s, err_s, base_offset=base_off,
+                    done_offsets=done_offsets)
     sc = Scanner(opts, writer, skip)
 
     t0 = time.time()
+    queued = 0
     for r in roots:
         try:
             st = os.lstat(os.fsdecode(r))
         except OSError as e:
             sys.stderr.write("cannot stat %s: %s\n" % (os.fsdecode(r), os.strerror(e.errno)))
+            with sc.lock:
+                sc.nerrs += 1
             continue
         if r not in skip:
             writer.put(_record(st, r), None, [])
         sc.submit(r, st.st_dev if opts.xdev else None)
+        queued += 1
+
+    if not queued:
+        # Nothing was ever queued, so the inflight count never rises and so
+        # never falls back to zero. The done event that both the workers and
+        # the wait below are watching would never fire, and the scan would sit
+        # there forever instead of saying it had no roots to walk.
+        sc.done_evt.set()
+        writer.close()
+        sys.stderr.write("no readable roots; nothing scanned\n")
+        return 1
 
     threads = []
     for _ in range(opts.jobs):
@@ -418,8 +606,59 @@ def _parse(rec):
         return None
 
 
-def read_manifest(paths, want_xattrs=False):
-    """Yield Rec (and XRec if want_xattrs) for every record in the manifest."""
+class ManifestStats(object):
+    """Tally of what read_manifest could not use.
+
+    A record that will not parse used to be dropped without a word, so a
+    truncated or corrupted manifest produced smaller numbers that looked no
+    different from correct ones. Every drop is counted here and reported.
+    """
+
+    def __init__(self):
+        self.records = 0
+        self.malformed = 0
+        self.truncated = 0
+        self.first_bad = None
+
+    @property
+    def dropped(self):
+        return self.malformed + self.truncated
+
+    def note_bad(self, rec, truncated=False):
+        if truncated:
+            self.truncated += 1
+        else:
+            self.malformed += 1
+        if self.first_bad is None:
+            self.first_bad = rec[:120]
+
+    def report(self):
+        """Warn about anything dropped. Returns the number of dropped records."""
+        if not self.dropped:
+            return 0
+        bits = []
+        if self.malformed:
+            bits.append("%d malformed" % self.malformed)
+        if self.truncated:
+            bits.append("%d cut off at end of file" % self.truncated)
+        sys.stderr.write(
+            "warning: skipped %d unreadable manifest record%s (%s) out of %d; "
+            "results below are incomplete\n"
+            % (self.dropped, "" if self.dropped == 1 else "s",
+               ", ".join(bits), self.records + self.dropped)
+        )
+        sys.stderr.write("  first bad record: %r\n" % (self.first_bad,))
+        return self.dropped
+
+
+def read_manifest(paths, want_xattrs=False, stats=None):
+    """Yield Rec (and XRec if want_xattrs) for every record in the manifest.
+
+    Records that will not parse are counted in stats rather than vanishing;
+    pass a ManifestStats and call its report() once this is exhausted.
+    """
+    if stats is None:
+        stats = ManifestStats()
     for p in paths:
         fh = sys.stdin.buffer if p == "-" else open(p, "rb")
         try:
@@ -436,14 +675,18 @@ def read_manifest(paths, want_xattrs=False):
                         continue
                     r = _parse(rec)
                     if r is None:
+                        stats.note_bad(rec)
                         continue
+                    stats.records += 1
                     if isinstance(r, XRec) and not want_xattrs:
                         continue
                     yield r
             if pending.strip():
-                r = _parse(pending)
-                if r is not None and (want_xattrs or not isinstance(r, XRec)):
-                    yield r
+                # No trailing separator, so the file stops mid-record. Such a
+                # tail can still parse - the path is the last field, so a cut
+                # one is simply shorter - which makes it a wrong path rather
+                # than an obvious error. Never hand it out.
+                stats.note_bad(pending, truncated=True)
         finally:
             if fh is not sys.stdin.buffer:
                 fh.close()
@@ -464,8 +707,9 @@ def cmd_du(opts):
     own_app = {}
     own_cnt = {}
     seen_inodes = set() if not opts.count_links else None
+    stats = ManifestStats()
 
-    for r in read_manifest(opts.manifest):
+    for r in read_manifest(opts.manifest, stats=stats):
         uid, blocks, size, path, nlink = r.uid, r.blocks, r.size, r.path, r.nlink
         if opts.user is not None and uid != opts.user:
             continue
@@ -499,6 +743,8 @@ def cmd_du(opts):
         sub_app[parent] += sub_app[d]
         sub_cnt[parent] += sub_cnt[d]
 
+    dropped = stats.report()
+
     roots = [d for d in sub_alloc if os.path.dirname(d) not in sub_alloc]
     base_depth = min((d.count(b"/") for d in roots), default=0)
 
@@ -527,7 +773,7 @@ def cmd_du(opts):
             % (a.encode(), p.encode(), cnt, ocnt, d)
         )
     outb.flush()
-    return 0
+    return 1 if dropped else 0
 
 
 def cmd_ids(opts):
@@ -538,7 +784,8 @@ def cmd_ids(opts):
     u_cnt = {}
     g_alloc = {}
     g_cnt = {}
-    for r in read_manifest(opts.manifest):
+    stats = ManifestStats()
+    for r in read_manifest(opts.manifest, stats=stats):
         uid, gid, blocks = r.uid, r.gid, r.blocks
         u_alloc[uid] = u_alloc.get(uid, 0) + blocks
         u_cnt[uid] = u_cnt.get(uid, 0) + 1
@@ -562,9 +809,10 @@ def cmd_ids(opts):
             print("  -> %d files, %s under IDs with no entry" % (orphan_n, human(orphan_bytes)))
         print("")
 
+    dropped = stats.report()
     emit("USERS", u_alloc, u_cnt, lambda i: pwd.getpwuid(i).pw_name)
     emit("GROUPS", g_alloc, g_cnt, lambda i: grp.getgrgid(i).gr_name)
-    return 0
+    return 1 if dropped else 0
 
 
 ACL_TAGS = {
@@ -631,7 +879,8 @@ def cmd_xattrs(opts):
     outb = sys.stdout.buffer
     n = 0
 
-    for r in read_manifest(opts.manifest, want_xattrs=True):
+    stats = ManifestStats()
+    for r in read_manifest(opts.manifest, want_xattrs=True, stats=stats):
         if not isinstance(r, XRec):
             continue
         if name_f is not None and name_f not in r.name:
@@ -667,7 +916,7 @@ def cmd_xattrs(opts):
             "(was it scanned with --xattrs?)\n"
         )
     outb.flush()
-    return 0
+    return 1 if stats.report() else 0
 
 
 # --------------------------------------------------------------------------
@@ -824,13 +1073,21 @@ def cmd_modperms(opts):
         sys.stderr.write("error: %s\n" % e)
         return 2
 
-    if (fmode is not None and dmode is fmode and fmode.octal is not None
-            and not opts.dir_mode and not (fmode.octal & 0o111)):
+    # The guard belongs on whatever is actually going to land on directories.
+    # Testing fmode, and requiring that it still be the same object as dmode,
+    # let "--mode 0600 --file-mode 0644" straight through: --file-mode rebinds
+    # fmode and leaves dmode holding the very octal the guard exists to catch.
+    # An explicit --dir-mode is left alone - naming directories is the
+    # documented way to say you meant it - and so is a --type that excludes
+    # directories, which the old test refused even though nothing would change.
+    touches_dirs = opts.type in (None, "d")
+    if (dmode is not None and dmode.octal is not None and not opts.dir_mode
+            and touches_dirs and not (dmode.octal & 0o111)):
         sys.stderr.write(
             "refusing to apply octal mode %04o to directories: it would remove\n"
             "traversal permission and orphan the subtree. Use --file-mode for files\n"
             "and --dir-mode for directories, or a symbolic mode using X (e.g. a+rX).\n"
-            % fmode.octal
+            % dmode.octal
         )
         return 2
 
@@ -922,7 +1179,6 @@ class Applier(object):
             with self.lock:
                 self.out_of_scope += 1
             return
-        is_link = r.typ == b"l"
         try:
             st = os.lstat(path)
         except OSError as e:
@@ -937,6 +1193,14 @@ class Applier(object):
                         "lstat\t%s\t%s\n" % (os.fsdecode(path), os.strerror(e.errno))
                     )
             return
+
+        # Whether this is a symlink has to come from the lstat, not from the
+        # manifest: if the path was replaced by a symlink after the scan,
+        # trusting the manifest would let the chmod below follow it and
+        # retarget another file. The manifest side still matters too - a
+        # symlink's recorded mode is a meaningless 0777, so never apply that
+        # to whatever occupies the path now.
+        is_link = statmod.S_ISLNK(st.st_mode) or r.typ == b"l"
 
         diffs = []
 
@@ -1030,7 +1294,8 @@ def _run_apply(opts, dry, transform=None, type_filter=None):
     # Files stream through immediately; only directories need ordering, and
     # there are far fewer of them, so buffering just those bounds memory.
     tf = os.fsencode(type_filter) if type_filter else None
-    for r in read_manifest(opts.manifest, want_xattrs=opts.xattrs):
+    stats = ManifestStats()
+    for r in read_manifest(opts.manifest, want_xattrs=opts.xattrs, stats=stats):
         if isinstance(r, XRec):
             if opts.xattrs:
                 xattrs.append(r)
@@ -1043,6 +1308,8 @@ def _run_apply(opts, dry, transform=None, type_filter=None):
             dirs.append(r)
         else:
             pool.put(r)
+
+    dropped = stats.report()
 
     pool.join()
     for _ in threads:
@@ -1072,7 +1339,7 @@ def _run_apply(opts, dry, transform=None, type_filter=None):
             "warning: every manifest entry was filtered out - check --root/--subtree\n"
         )
     rc = 0
-    if app.failed:
+    if app.failed or dropped:
         rc = 1
     if app.missing and getattr(opts, "strict_missing", False):
         rc = 1
@@ -1118,7 +1385,8 @@ def main(argv=None):
     s.add_argument("paths", nargs="+")
     s.add_argument("-o", "--output", default="manifest.mf",
                    help="manifest path, or - for stdout (default: manifest.mf)")
-    s.add_argument("-j", "--jobs", type=int, default=8, help="worker threads (default 8)")
+    s.add_argument("-j", "--jobs", type=positive_jobs, default=8,
+                   help="worker threads (default 8)")
     s.add_argument("-x", "--exclude", action="append",
                    help="skip directories whose path contains this substring (repeatable)")
     s.add_argument("--xdev", action="store_true", help="do not cross filesystem boundaries")
@@ -1151,7 +1419,8 @@ def main(argv=None):
 
     def add_apply_args(sp):
         sp.add_argument("manifest", nargs="+", help="manifest file(s), or - for stdin")
-        sp.add_argument("-j", "--jobs", type=int, default=8, help="worker threads (default 8)")
+        sp.add_argument("-j", "--jobs", type=positive_jobs, default=8,
+                        help="worker threads (default 8)")
         sp.add_argument("--root", default=None, metavar="OLD=NEW",
                         help="rewrite path prefix OLD to NEW, and restrict to entries "
                              "under OLD (restore to a different mount)")
@@ -1194,7 +1463,8 @@ def main(argv=None):
                    help="clear these bits from each entry's existing mode (e.g. 027)")
     m.add_argument("--type", choices=["f", "d", "l"], default=None,
                    help="only touch entries of this type")
-    m.add_argument("-j", "--jobs", type=int, default=8, help="worker threads (default 8)")
+    m.add_argument("-j", "--jobs", type=positive_jobs, default=8,
+                   help="worker threads (default 8)")
     m.add_argument("-x", "--exclude", action="append",
                    help="skip directories whose path contains this substring")
     m.add_argument("--xdev", action="store_true", help="do not cross filesystem boundaries")
