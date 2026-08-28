@@ -16,7 +16,6 @@ and files that vanish mid-walk.
 ## Install
 
 ```sh
-curl -O <wherever-you-put-it>/fswalk.py
 chmod +x fswalk.py
 ./fswalk.py --version
 ```
