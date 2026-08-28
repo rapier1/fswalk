@@ -153,8 +153,39 @@ Sort by size, largest first.
 .BI \-\-min\-size " BYTES"
 Hide directories smaller than this.
 .TP
+.B \-\-by\-user
+One line per user, largest first, as
+.IR "name uid allocated apparent files" .
+Names are resolved through
+.BR passwd (5);
+a uid with no account prints as
+.B <ORPHANED>
+with the number still in the second column.
+.BR ids (1)\-style
+totals differ from these, as
+.B ids
+sums every record without deduplicating hardlinks and covers groups too.
+.TP
+.B \-\-by\-user\-dirs
+Per\-user directory breakdown, as
+.IR "name uid allocated apparent subtree\-files own\-files path" .
+Users are ordered largest first and each user's directories likewise. Totals
+roll up through directories owned by somebody else, so a user's row for the
+tree root is their entire footprint and matches their
+.B \-\-by\-user
+line. Every directory is listed for every user, including ones holding nothing
+of theirs, so the output is (users \(mu directories) rows; use
+.B \-\-min\-size 1
+to drop the empty ones and
+.B \-d
+to bound the depth.
+.TP
 .BI \-\-user " UID"
-Only count files owned by this numeric uid. The directory tree is still reported
+Only count files owned by this numeric uid. With
+.B \-\-by\-user
+or
+.BR \-\-by\-user\-dirs
+it restricts the report to that one uid instead. The directory tree is still reported
 in full: every directory appears, including ones holding nothing owned by that
 uid, which is what allows totals to roll up through directories owned by someone
 else. Combine with

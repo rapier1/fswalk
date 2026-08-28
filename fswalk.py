@@ -724,7 +724,137 @@ def human(n):
         n /= 1024.0
 
 
+def _uid_namer():
+    """uid -> name, tolerating accounts that no longer exist."""
+    import pwd
+    cache = {}
+
+    def name(uid):
+        if uid not in cache:
+            try:
+                cache[uid] = pwd.getpwuid(uid).pw_name
+            except (KeyError, OSError):
+                cache[uid] = "<ORPHANED>"
+        return cache[uid]
+
+    return name
+
+
+def _size(n, human_readable):
+    return (human(n) if human_readable else str(n)).encode()
+
+
+def _du_by_user(opts):
+    """Per-user totals, either one line each or a full directory breakdown."""
+    stats = ManifestStats()
+    seen_inodes = set() if not opts.count_links else None
+    alldirs = set()
+    own = {}   # uid -> {dir: [alloc, apparent, files]}
+    tot = {}   # uid -> [alloc, apparent, files]
+
+    def bump(table, key, alloc, app, cnt):
+        e = table.get(key)
+        if e is None:
+            table[key] = [alloc, app, cnt]
+        else:
+            e[0] += alloc
+            e[1] += app
+            e[2] += cnt
+
+    for r in read_manifest(opts.manifest, stats=stats):
+        if r.typ == b"d":
+            # The skeleton is collected for every directory regardless of who
+            # owns it, so each user's totals can roll up through directories
+            # belonging to somebody else.
+            alldirs.add(r.path)
+        if opts.user is not None and r.uid != opts.user:
+            continue
+        if r.typ == b"d":
+            bump(tot, r.uid, r.blocks, 0, 0)
+            if opts.by_user_dirs:
+                bump(own.setdefault(r.uid, {}), r.path, r.blocks, 0, 0)
+            continue
+        if seen_inodes is not None and r.nlink > 1:
+            key = (r.dev, r.ino)
+            if key in seen_inodes:
+                continue
+            seen_inodes.add(key)
+        bump(tot, r.uid, r.blocks, r.size, 1)
+        if opts.by_user_dirs:
+            bump(own.setdefault(r.uid, {}), os.path.dirname(r.path),
+                 r.blocks, r.size, 1)
+
+    dropped = stats.report()
+    name_of = _uid_namer()
+    outb = sys.stdout.buffer
+    order = sorted(tot, key=lambda u: (-tot[u][0], name_of(u)))
+
+    if not opts.by_user_dirs:
+        for uid in order:
+            alloc, app, cnt = tot[uid]
+            if alloc < opts.min_size:
+                continue
+            outb.write(b"%s\t%d\t%s\t%s\t%d\n" % (
+                os.fsencode(name_of(uid)), uid,
+                _size(alloc, opts.human), _size(app, opts.human), cnt))
+        outb.flush()
+        return 1 if dropped else 0
+
+    roots = [d for d in alldirs if os.path.dirname(d) not in alldirs]
+    base_depth = min((d.count(b"/") for d in roots), default=0)
+    deep_first = sorted(alldirs, key=lambda p: p.count(b"/"), reverse=True)
+    rows_out = 0
+
+    for uid in order:
+        mine = own.get(uid, {})
+        sub = dict((d, list(e)) for d, e in mine.items())
+        # Pull in the ancestors of everything this user touches, so the rollup
+        # below has an unbroken chain up to the root even where the
+        # intervening directories hold nothing of theirs.
+        for d in list(sub):
+            p = os.path.dirname(d)
+            while p in alldirs and p not in sub:
+                sub[p] = [0, 0, 0]
+                p = os.path.dirname(p)
+        for d in deep_first:
+            e = sub.get(d)
+            if e is None:
+                continue
+            p = os.path.dirname(d)
+            if p == d:
+                continue
+            pe = sub.get(p)
+            if pe is None:
+                continue
+            pe[0] += e[0]
+            pe[1] += e[1]
+            pe[2] += e[2]
+
+        uname = os.fsencode(name_of(uid))
+        rows = []
+        for d in alldirs:
+            alloc, app, cnt = sub.get(d, (0, 0, 0))
+            if alloc < opts.min_size:
+                continue
+            if opts.depth is not None and d.count(b"/") - base_depth > opts.depth:
+                continue
+            rows.append((-alloc, d, app, cnt, mine.get(d, (0, 0, 0))[2]))
+        rows.sort()
+        for negalloc, d, app, cnt, owncnt in rows:
+            outb.write(b"%s\t%d\t%s\t%s\t%d\t%d\t%s\n" % (
+                uname, uid, _size(-negalloc, opts.human),
+                _size(app, opts.human), cnt, owncnt, d))
+        rows_out += len(rows)
+
+    outb.flush()
+    sys.stderr.write("%d users across %d directories, %d rows\n"
+                     % (len(order), len(alldirs), rows_out))
+    return 1 if dropped else 0
+
+
 def cmd_du(opts):
+    if opts.by_user or opts.by_user_dirs:
+        return _du_by_user(opts)
     own_alloc = {}
     own_app = {}
     own_cnt = {}
@@ -1637,6 +1767,11 @@ def main(argv=None):
     d.add_argument("-S", "--sort", action="store_true", help="sort by size, largest first")
     d.add_argument("--min-size", type=int, default=0, help="hide directories below this many bytes")
     d.add_argument("--user", type=int, default=None, help="only count files owned by this uid")
+    d.add_argument("--by-user", action="store_true",
+                   help="one line per user: name, uid, totals, largest first")
+    d.add_argument("--by-user-dirs", action="store_true",
+                   help="per-user directory breakdown, users and then their "
+                        "directories largest first")
     d.add_argument("--count-links", dest="count_links", action="store_true", default=False,
                    help="count every hardlink separately (matches du -l); "
                         "default counts hardlinked content once, as du does")

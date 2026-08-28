@@ -138,6 +138,7 @@ existed.
 ```sh
 ./fswalk.py du manifest.mf [-d DEPTH] [-H] [-S] [--min-size N]
                            [--user UID] [--count-links]
+                           [--by-user] [--by-user-dirs]
 ```
 
 Output columns, tab-separated:
@@ -154,6 +155,54 @@ does; `--count-links` gives you the `du -l` number instead.
 Both hardlink numbers are worth knowing before an archive-based migration: the
 deduplicated figure is real space consumed, the counted figure is what you get
 if the archive format doesn't preserve links.
+
+#### Per-user reporting
+
+`--by-user` gives one line per user, largest first — the compact answer to who
+is using the space:
+
+```
+name   uid   allocated   apparent   files
+```
+
+With `-H`:
+
+```
+alice        1001    2.1T    1.9T    184291
+jsmith       1042    412.3G  400.1G   88104
+<ORPHANED>   75794   88.2G    87.0G   12043
+```
+
+`--by-user-dirs` is the detailed form: for every user, every directory in the
+tree with that user's totals rolled up through it. Users largest first, and each
+user's directories largest first.
+
+```
+name   uid   allocated   apparent   subtree-files   own-files   path
+```
+
+Names come from `passwd`. A uid with no account shows as `<ORPHANED>` with the
+number still in the second column, which is the pair you need when the account
+is gone.
+
+Both forms honour `-H`, `--min-size` and `--count-links`, and `--user` restricts
+the report to a single uid; `--by-user-dirs` also honours `-d`. Totals roll up
+through directories owned by somebody else, so a user's row for the tree root is
+their entire footprint — it matches their `--by-user` line exactly.
+
+Every directory is listed for every user, including ones where that user has
+nothing, so the output is (users × directories) rows. That is deliberate, and on
+a large multi-user tree it is a lot of lines: 500 users across a million
+directories is 500 million of them. `--min-size 1` drops the empty rows and `-d`
+bounds the depth. The rollup itself is proportional to where users actually have
+data rather than to the cross-product, so it stays fast — 50 users over 1641
+directories is 82,050 rows in under a third of a second.
+
+`ids` answers a related question but sums every record without deduplicating
+hardlinks, and covers groups as well as users. `--by-user` uses `du`'s hardlink
+handling, so the two disagree wherever hardlinks are in play.
+
+#### Filtering to one user
 
 `--user` counts only files owned by that uid, but the directory tree is still
 reported in full. Every directory appears, including ones where that user has
