@@ -416,10 +416,18 @@ Report what would change without changing it.
 Print every change.
 .TP
 \fB\-x\fR, \fB\-\-exclude\fR \fISUBSTRING\fR
-Skip directories whose path contains this substring.
+Skip directories whose path contains this substring. Unlike
+.BR scan ,
+which records the boundary directory so that
+.B du
+can show where the walk stopped, nothing about an excluded directory is changed
+here \- the pre\-image doubles as the worklist, and the exclusion means what it
+says.
 .TP
 .B \-\-xdev
-Do not cross filesystem boundaries.
+Do not cross filesystem boundaries. As with
+.BR \-\-exclude ,
+the boundary directory is left alone rather than merely undescended.
 .TP
 \fB\-j\fR, \fB\-\-jobs\fR \fIN\fR
 Worker threads. Default 8. Must be at least 1.

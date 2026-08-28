@@ -131,7 +131,9 @@ if none of them can be, the scan says so and exits 1.
 `-x`/`--exclude` and `--xdev` prune a subtree but still record the boundary
 directory itself, so `du` shows you where the walk stopped. A pruned directory
 left out of the manifest entirely would be indistinguishable from one that never
-existed.
+existed. `modperms` is the exception: there the manifest doubles as the worklist
+for the change, so an excluded directory stays out of it altogether and is not
+touched.
 
 ### du
 
@@ -495,6 +497,34 @@ them.
 A high `-j` against a shared metadata server is a real load. On a busy
 production filesystem, talk to whoever runs it before pointing 32 threads at
 the whole tree.
+
+## Tests
+
+```sh
+python3 test_fswalk.py            # all of them
+python3 test_fswalk.py -v         # ... and name each one
+python3 test_fswalk.py DuTests    # one class
+```
+
+Around 120 tests covering the walk, resume, the manifest format, the rollups,
+the mode parser, and the permission and ownership paths. Stdlib only, no root
+required, and nothing outside a temporary directory is touched. Tests that need
+extended attributes or a `chmod` binary skip themselves when those are missing,
+so skips on a restricted host are expected rather than suspicious.
+
+Where a number can be computed two ways, it is. The `du` rollups are checked
+against reference implementations in the test file that sum every entry at or
+under a directory by brute force — no rollup, no ordering, no shared work. They
+are far too slow to ship, which is the point: they are simple enough to read
+and agree with, so a disagreement means the fast path is what needs explaining.
+The mode parser is checked the same way, against GNU `chmod` itself.
+
+Set `FSWALK` to point the suite at a modified copy. That is how you confirm
+these tests would actually catch a regression rather than merely passing:
+
+```sh
+FSWALK=/tmp/broken.py python3 test_fswalk.py
+```
 
 ## Exit status
 
