@@ -44,7 +44,9 @@ writes it.
 
 Because the manifest is a plain append-only text stream rather than a database,
 a crash six hours into a scan keeps everything written up to that point, and you
-can pipe it, `grep` it, `sort` it, or compress it with whatever you like.
+can pipe it, `grep` it, `sort` it, or compress it with whatever you like. With
+`--done-file`, a later `--resume` picks up from the last directory that finished
+rather than starting the walk over.
 
 ## Quick start
 
@@ -100,13 +102,36 @@ metadata server.
 `--xattrs` additionally captures extended attributes and POSIX ACLs. It costs
 two extra syscalls per entry, so leave it off unless the tree uses them.
 
-`--done-file` records completed directories; `--resume` then appends to an
-existing manifest and skips them. Ctrl-C flushes cleanly and tells you so.
+`--done-file` records the directories that finished; `--resume` then appends to
+an existing manifest and skips them. `--resume` requires `--done-file` — without
+one there is no record of what completed, so the whole tree would be walked
+again and appended to what is already there.
+
+A directory reaches the done file only once it has been read all the way
+through, and the manifest is flushed before that done record is written. The
+done file can therefore lag the manifest after a crash but never lead it, and
+each done record carries the manifest offset it covers, so `--resume` trims the
+interrupted run's partial tail before appending. A scan interrupted any number
+of times ends up with the same manifest as one that ran straight through: no
+lost subtrees, and no duplicate records inflating `du`.
+
+Ctrl-C flushes cleanly and tells you so. Whichever directory each worker was in
+the middle of is discarded rather than half-recorded, and is walked again on
+resume. Resuming does not re-`stat` the contents of directories that already
+finished — it reads `d_type` from the directory stream to find subdirectories
+and nothing more — but it does still open and read each one, because the done
+file records which directories completed, not the shape of the tree.
 
 Errors never stop the walk. Unreadable directories, dangling symlinks, and
 files that disappear mid-scan are recorded (or silently skipped, for the
 `ENOENT`/`ESTALE` races that are normal on a live filesystem) and the walk
-continues.
+continues. A path given on the command line that cannot be stat'd is an error;
+if none of them can be, the scan says so and exits 1.
+
+`-x`/`--exclude` and `--xdev` prune a subtree but still record the boundary
+directory itself, so `du` shows you where the walk stopped. A pruned directory
+left out of the manifest entirely would be indistinguishable from one that never
+existed.
 
 ### du
 
@@ -130,6 +155,12 @@ Both hardlink numbers are worth knowing before an archive-based migration: the
 deduplicated figure is real space consumed, the counted figure is what you get
 if the archive format doesn't preserve links.
 
+`--user` counts only files owned by that uid, but the directory tree is still
+reported in full. Every directory appears, including ones where that user has
+nothing, which is what lets the totals roll up through directories owned by
+somebody else — and an empty directory is still a real part of the tree. Add
+`--min-size 1` if you want the zero rows out of the way.
+
 ### ids
 
 ```sh
@@ -141,7 +172,7 @@ USERS
 ID           NAME                               SIZE          COUNT
 1042         jsmith                            2.1T          184291
 75794        <ORPHANED>                      412.3G           88104
-  -> 88104 files, 412.3G under IDs with no entry
+  -> 88104 entries, 412.3G under IDs with no entry
 ```
 
 Orphaned IDs — files owned by accounts that no longer exist in `passwd` or
@@ -174,13 +205,18 @@ out whether ACLs are in use across a large tree at all.
 
 ```sh
 ./fswalk.py verify manifest.mf [--root OLD=NEW] [--subtree PATH]
-                               [--report-missing] [--strict-missing]
+                               [--report-missing] [--strict-missing] [--xattrs]
                                [--no-owner] [--no-mode] [--no-times] [-j N]
 ```
 
 Compares the live tree against a manifest and prints every entry whose
 ownership, mode, or timestamps differ. Changes nothing. Exits 0 when nothing
-differs.
+differs and 1 when something does, so it works directly as an acceptance test.
+
+`--xattrs` also compares extended attributes and ACLs against a manifest scanned
+with `--xattrs`, reporting each as `missing` or `differs` on its own summary
+line. Attributes present on disk but absent from the manifest are not reported;
+that is an addition rather than drift.
 
 `--report-missing` additionally lists manifest entries that no longer exist on
 disk — the check for files lost in transit. `--strict-missing` makes those
@@ -196,6 +232,12 @@ affect the exit status. Both `--root` and `--subtree` work here too.
 
 Reapplies uid, gid, mode (including setuid, setgid and sticky bits), mtime and
 atime from the manifest. With `--xattrs`, also extended attributes and ACLs.
+
+An entry whose type on disk no longer matches the manifest — a recorded file
+that is now a directory, or a symlink — is skipped whole and counted as `type
+mismatch` in the summary. The record describes a different object from the one
+sitting there now, so its mode, ownership and timestamps are all equally
+inapplicable. `verify` reports the same thing as drift.
 
 Directories are applied **deepest-first**. Restoring a parent's restrictive mode
 before its children have been touched would lock you out of the subtree; this
@@ -281,16 +323,36 @@ you pass `--backup`). Undo is:
 ./fswalk.py restore fswalk-preimage-1756304812.mf
 ```
 
-**A bare octal `--mode` with no execute bits is refused.** `--mode 0644` applied
-across a tree strips the execute bit from every directory and makes the whole
-subtree untraversable. Use `--file-mode`/`--dir-mode`, or a symbolic mode with
-`X`, or `--umask`.
+The pre-image is created with `O_EXCL` and `O_NOFOLLOW` at mode 0600. `modperms`
+is the subcommand you run as root, so it will not follow a symlink planted at
+that path, will not overwrite a file already there, and does not leave a
+world-readable inventory of the tree behind. If the name is taken it says so;
+pick another with `--backup`. `--no-backup` still needs a manifest for the apply
+phase — it writes one into a private temporary directory and removes it
+afterwards.
 
-`--mode` accepts full chmod symbolic syntax: `g+w`, `o-rwx`, `u=rwx,go=rx`,
-`g+s`, `+t`, `g=u`, and `X` (execute on directories and already-executable files
-only). The parser was differential-tested against GNU `chmod` across 440
-combinations of spec, starting mode, and file-vs-directory, including the POSIX
-rule that `=` leaves setuid and setgid alone on directories unless `s` is named.
+**A mode that would leave directories with no execute bit is refused.**
+`--mode 0644` across a tree strips traversal from every directory and orphans
+the whole subtree; so do `--mode a-x` and `--umask 111`. All three are caught.
+Use `--file-mode`/`--dir-mode`, or a symbolic mode with `X`. An explicit
+`--dir-mode` is never second-guessed — naming directories is how you say you
+meant it — and `--type f`/`--type l` skip the check, since directories cannot be
+touched either way.
+
+`--mode` accepts chmod symbolic syntax: `g+w`, `o-rwx`, `u=rwx,go=rx`, `g+s`,
+`a+t`, `g=u`, and `X` (execute on directories and already-executable files
+only). The parser is differential-tested against GNU `chmod` over 8280
+combinations of spec, starting mode, and file-vs-directory, at three umasks,
+with no divergence — including the POSIX rule that `=` leaves setuid and setgid
+alone on directories unless `s` is named, and that the sticky bit belongs to
+`o`, so `u+t` is a no-op.
+
+One deliberate departure from `chmod`: a clause with no `who`, such as `+w`, is
+rejected rather than accepted. To `chmod` it means "everyone, less the invoking
+shell's umask", which would make a tree-wide run depend on ambient state that
+appears nowhere in the command line. Write `a+w` to mean everyone.
+
+`--mode` and `--umask` are mutually exclusive.
 
 `--owner` takes names or numeric IDs in any of `user`, `user:group`, `:group`,
 `user:` (the user's primary group, as `chown` does), or `uid:gid`.
@@ -338,6 +400,12 @@ reproduce byte-for-byte is a path you can't `chown` later.
 
 Manifests from earlier versions without the `atime` column are still readable.
 
+Records that will not parse are counted and reported rather than skipped in
+silence, and the reading command exits 1. A corrupted manifest otherwise gives
+smaller numbers that look no different from correct ones. A final record with no
+trailing NUL is treated as truncated and dropped rather than used: the path is
+the last field, so a cut-off one still parses and would yield a wrong path.
+
 ## Processing manifests with other tools
 
 The format is deliberately shell-friendly:
@@ -381,9 +449,10 @@ the whole tree.
 
 ## Exit status
 
-`0` success. `1` errors occurred during the operation, or entries were missing
-under `--strict-missing`. `2` bad arguments, or a refused operation such as an
-unsafe directory mode.
+`0` success. `1` errors occurred during the operation — drift found by `verify`,
+unreadable or unparseable manifest records, a scan with no walkable roots, or
+entries missing under `--strict-missing`. `2` bad arguments, or a refused
+operation such as an unsafe directory mode.
 
 ## Limitations
 
@@ -392,5 +461,11 @@ unsafe directory mode.
 - `restore` reapplies metadata to files that already exist. It doesn't create
   files, recreate symlinks, or restore contents. It's a metadata tool.
 - Permission bits can't be set on symlinks; Linux has no `lchmod`. Ownership
-  can, and is.
+  can, and is. Whether an entry is a symlink is decided by a fresh `lstat` when
+  the change is applied, not by the manifest, so a path swapped for a symlink
+  after the scan is never `chmod`ed through to its target. The `chmod` itself
+  goes through an `O_PATH`/`O_NOFOLLOW` descriptor via `/proc/self/fd`, so it
+  acts on the inode that was inspected rather than on whatever the path
+  resolves to a moment later. Without `O_PATH` or `/proc` it says so and falls
+  back to a plain `chmod`.
 - `chown` to another user requires root.

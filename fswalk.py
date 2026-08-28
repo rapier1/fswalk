@@ -34,24 +34,20 @@ trip exactly. Path is the last field so embedded tabs, spaces and newlines
 in filenames are unambiguous when split on the first N tabs.
 """
 
-from __future__ import print_function
-
 import argparse
 import base64
 import collections
 import re
 import struct
 import errno
+import tempfile
 import os
 import stat as statmod
 import sys
 import threading
 import time
 
-try:
-    import queue
-except ImportError:  # pragma: no cover
-    import Queue as queue  # type: ignore
+import queue
 
 __version__ = "1.0"
 
@@ -298,15 +294,28 @@ class Scanner(object):
                     isdir = statmod.S_ISDIR(st.st_mode)
 
                 if isdir:
+                    pruned = False
                     if opts.xdev and xdev_root is not None:
                         if st is None:  # deferred; only xdev needs it
                             try:
                                 st = entry.stat(follow_symlinks=False)
                             except OSError:
                                 continue
-                        if st.st_dev != xdev_root:
-                            continue
-                    if self._excluded(epath):
+                        pruned = st.st_dev != xdev_root
+                    if not pruned:
+                        pruned = self._excluded(epath)
+                    if pruned:
+                        # Record the directory but do not descend into it. A
+                        # pruned subtree left out of the manifest altogether
+                        # cannot be told apart from one that never existed, so
+                        # du could not show where the boundary was.
+                        if not already_done:
+                            if st is None:
+                                try:
+                                    st = entry.stat(follow_symlinks=False)
+                                except OSError:
+                                    continue
+                            out.append(_record(st, epath))
                         continue
                     subdirs.append((epath, st, xdev_root))
                 elif not already_done:
@@ -618,11 +627,12 @@ class ManifestStats(object):
         self.records = 0
         self.malformed = 0
         self.truncated = 0
+        self.unreadable = 0
         self.first_bad = None
 
     @property
     def dropped(self):
-        return self.malformed + self.truncated
+        return self.malformed + self.truncated + self.unreadable
 
     def note_bad(self, rec, truncated=False):
         if truncated:
@@ -636,6 +646,8 @@ class ManifestStats(object):
         """Warn about anything dropped. Returns the number of dropped records."""
         if not self.dropped:
             return 0
+        if not self.malformed and not self.truncated:
+            return self.dropped  # unreadable files already said so
         bits = []
         if self.malformed:
             bits.append("%d malformed" % self.malformed)
@@ -660,7 +672,17 @@ def read_manifest(paths, want_xattrs=False, stats=None):
     if stats is None:
         stats = ManifestStats()
     for p in paths:
-        fh = sys.stdin.buffer if p == "-" else open(p, "rb")
+        if p == "-":
+            fh = sys.stdin.buffer
+        else:
+            try:
+                fh = open(p, "rb")
+            except OSError as e:
+                sys.stderr.write(
+                    "cannot read manifest %s: %s\n" % (p, os.strerror(e.errno))
+                )
+                stats.unreadable += 1
+                continue
         try:
             pending = b""
             while True:
@@ -711,13 +733,18 @@ def cmd_du(opts):
 
     for r in read_manifest(opts.manifest, stats=stats):
         uid, blocks, size, path, nlink = r.uid, r.blocks, r.size, r.path, r.nlink
-        if opts.user is not None and uid != opts.user:
-            continue
+        wanted = opts.user is None or uid == opts.user
         if r.typ == b"d":
-            # a directory's own inode allocation counts toward itself, as in du
-            own_alloc[path] = own_alloc.get(path, 0) + blocks
+            # Every directory joins the skeleton even when the filter excludes
+            # its owner. Only its own blocks are conditional. Dropping the
+            # record outright left a hole that the rollup below stops at, so
+            # --user never reached a total for the tree - only for whichever
+            # directories happened to hold matching files directly.
+            own_alloc[path] = own_alloc.get(path, 0) + (blocks if wanted else 0)
             own_app.setdefault(path, 0)  # GNU du excludes dir st_size from apparent
             own_cnt.setdefault(path, 0)
+            continue
+        if not wanted:
             continue
         if seen_inodes is not None and nlink > 1:
             key = (r.dev, r.ino)
@@ -806,7 +833,8 @@ def cmd_ids(opts):
                 orphan_n += cnt[i]
             print("%-12d %-24s %14s %14d" % (i, name, human(alloc[i]), cnt[i]))
         if orphan_n:
-            print("  -> %d files, %s under IDs with no entry" % (orphan_n, human(orphan_bytes)))
+            print("  -> %d entries, %s under IDs with no entry"
+                  % (orphan_n, human(orphan_bytes)))
         print("")
 
     dropped = stats.report()
@@ -923,10 +951,6 @@ def cmd_xattrs(opts):
 # mode and owner specifications
 # --------------------------------------------------------------------------
 
-_PERM_BITS = {
-    "r": 0o444, "w": 0o222, "x": 0o111,
-    "s": 0o6000, "t": 0o1000,
-}
 _WHO_MASK = {"u": 0o4700, "g": 0o2070, "o": 0o1007, "a": 0o7777}
 
 
@@ -946,7 +970,19 @@ class ModeSpec(object):
             if not m:
                 raise ValueError("bad mode clause %r in %r" % (clause, spec))
             who, op, perms = m.groups()
-            self.clauses.append((who or "a", op, perms))
+            if not who:
+                # chmod reads a bare "+w" as "a+w, minus the invoking shell's
+                # umask". Honouring that would make a tree-wide run depend on
+                # ambient state that is nowhere in the command line; ignoring
+                # it would quietly grant more than chmod does. Ask instead.
+                c = clause.strip()
+                raise ValueError(
+                    "mode clause %r needs an explicit u, g, o or a. To chmod a "
+                    "bare %r means \"everyone, less the invoking shell's "
+                    "umask\", so the result would depend on where it was run "
+                    "from. Write a%s to mean everyone." % (c, c, c)
+                )
+            self.clauses.append((who, op, perms))
         if not self.clauses:
             raise ValueError("empty mode specification %r" % spec)
 
@@ -987,7 +1023,13 @@ class ModeSpec(object):
                             elif w == "g":
                                 bits |= 0o2000
                         elif ch == "t":
-                            bits |= 0o1000
+                            # POSIX and GNU attach the sticky bit to "o", so
+                            # u+t and g+t are no-ops. Setting it for any who
+                            # made --mode u+t sticky an entire tree, and
+                            # --mode u-t strip it off directories that wanted
+                            # it. "a" has already expanded to ugo by here.
+                            if w == "o":
+                                bits |= 0o1000
 
             if op == "+":
                 mode |= bits
@@ -1009,8 +1051,9 @@ class UmaskSpec(object):
     def __init__(self, spec):
         if not re.match(r"^[0-7]{1,4}$", spec.strip()):
             raise ValueError("umask must be octal, got %r" % spec)
+        self.spec = spec
         self.mask = int(spec, 8)
-        self.octal = None  # never a fixed mode, so the directory guard skips it
+        self.octal = None  # not a fixed mode, so the octal guard skips it
 
     def apply(self, cur, is_dir):
         return cur & ~self.mask & 0o7777
@@ -1049,6 +1092,21 @@ def parse_owner(spec):
     if uid is None and gid is None:
         raise ValueError("owner specification %r selects nothing" % spec)
     return uid, gid
+
+
+def _strips_traversal(spec):
+    """True when a mode spec takes execute off a directory whatever it holds.
+
+    The octal guard only sees a fixed mode, but --mode a-x and --umask 111
+    orphan a subtree just as completely. Try the spec against a spread of
+    directory modes and report only when every one of them comes back with no
+    execute bit at all: if some survive, the outcome depends on the directory
+    and refusing would be a false alarm.
+    """
+    for cur in (0o755, 0o775, 0o750, 0o700, 0o2775, 0o1777):
+        if spec.apply(cur, True) & 0o111:
+            return False
+    return True
 
 
 def cmd_modperms(opts):
@@ -1091,30 +1149,66 @@ def cmd_modperms(opts):
         )
         return 2
 
+    if (dmode is not None and dmode.octal is None and not opts.dir_mode
+            and touches_dirs and _strips_traversal(dmode)):
+        sys.stderr.write(
+            "refusing to apply %r to directories: it takes traversal permission\n"
+            "off every one of them and orphans the subtree. Use --dir-mode if you\n"
+            "mean it, or X instead of x so only directories keep execute (a+rX).\n"
+            % dmode.spec
+        )
+        return 2
+
     # Phase 1: walk, recording the current state so the change is reversible.
     backup = opts.backup
     if backup is None and not opts.no_backup:
         backup = "fswalk-preimage-%d.mf" % int(time.time())
+
+    tmpdir = None
     if backup:
         sys.stderr.write("recording current state to %s\n" % backup)
-        scan_opts = argparse.Namespace(
-            paths=opts.paths, output=backup, jobs=opts.jobs, exclude=opts.exclude,
-            exclude_b=[], xdev=opts.xdev, xattrs=False, done_file=None,
-            error_file=None, resume=False, progress=opts.progress, strict=False,
-        )
-        rc = cmd_scan(scan_opts)
-        if rc:
-            return rc
     else:
         sys.stderr.write("warning: --no-backup; this change will not be reversible\n")
-        scan_opts = argparse.Namespace(
-            paths=opts.paths, output=opts.temp_manifest, jobs=opts.jobs,
-            exclude=opts.exclude, exclude_b=[], xdev=opts.xdev, xattrs=False,
-            done_file=None, error_file=None, resume=False, progress=opts.progress,
-            strict=False,
-        )
-        cmd_scan(scan_opts)
-        backup = opts.temp_manifest
+        if opts.temp_manifest:
+            backup = opts.temp_manifest
+        else:
+            # The apply phase reads back what the walk wrote, so there has to
+            # be a file somewhere even with --no-backup. A private 0700
+            # directory cannot be traversed by anyone else, so nothing in it
+            # can be redirected, read, or left behind for someone to find.
+            tmpdir = tempfile.mkdtemp(prefix="fswalk-modperms-")
+            backup = os.path.join(tmpdir, "preimage.mf")
+
+    if backup == "-":
+        sys.stderr.write("--backup needs a real file; the apply phase reads "
+                         "it back\n")
+        return 2
+    try:
+        _create_preimage(backup)
+    except ValueError as e:
+        sys.stderr.write("error: %s\n" % e)
+        return 2
+
+    try:
+        return _modperms_apply(opts, backup, fmode, dmode, new_uid, new_gid)
+    finally:
+        if tmpdir is not None:
+            for victim, remove in ((backup, os.unlink), (tmpdir, os.rmdir)):
+                try:
+                    remove(victim)
+                except OSError:
+                    pass
+
+
+def _modperms_apply(opts, backup, fmode, dmode, new_uid, new_gid):
+    scan_opts = argparse.Namespace(
+        paths=opts.paths, output=backup, jobs=opts.jobs, exclude=opts.exclude,
+        exclude_b=[], xdev=opts.xdev, xattrs=False, done_file=None,
+        error_file=None, resume=False, progress=opts.progress, strict=False,
+    )
+    rc = cmd_scan(scan_opts)
+    if rc:
+        return rc
 
     # Phase 2: compute targets and apply, deepest-first.
     apply_opts = argparse.Namespace(
@@ -1134,6 +1228,74 @@ def cmd_modperms(opts):
 
     return _run_apply(apply_opts, dry=opts.dry_run, transform=transform,
                       type_filter=opts.type)
+
+
+_PROC_FD = "/proc/self/fd"
+_CAN_PIN_CHMOD = hasattr(os, "O_PATH") and os.path.isdir(_PROC_FD)
+
+
+def _chmod_pinned(path, mode, st):
+    """chmod the exact inode st describes, leaving no symlink window.
+
+    Between the lstat that decided this was not a symlink and the chmod
+    itself, the entry can still be swapped for one. Linux has no lchmod, but
+    an O_PATH descriptor opened O_NOFOLLOW pins a single inode and chmod
+    through /proc/self/fd reaches it, which is the workaround open(2)
+    documents. Note that O_PATH *opens* a symlink rather than refusing it, so
+    the fstat below is what actually rejects one, not O_NOFOLLOW.
+
+    Raises OSError(ESTALE) when the path no longer refers to the inode that
+    was inspected: the entry changed underneath us and the recorded mode does
+    not describe whatever is there now.
+    """
+    if not _CAN_PIN_CHMOD:
+        os.chmod(path, mode)
+        return
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        cur = os.fstat(fd)
+        if (statmod.S_ISLNK(cur.st_mode)
+                or cur.st_dev != st.st_dev or cur.st_ino != st.st_ino):
+            raise OSError(errno.ESTALE, "entry replaced since it was checked")
+        os.chmod("%s/%d" % (_PROC_FD, fd), mode)
+    finally:
+        os.close(fd)
+
+
+def _create_preimage(path):
+    """Create the pre-change manifest, refusing to follow a symlink or to
+    overwrite something already there.
+
+    modperms is the one subcommand normally run as root, so both the old fixed
+    /tmp name and an auto-named file in a world-writable cwd could be
+    pre-created as a symlink by another user and quietly point this at a file
+    of their choosing. O_EXCL and O_NOFOLLOW take that away. Refusing an
+    existing file also stops a second run from destroying the first run's
+    preimage, and 0600 keeps a full inventory of the tree from being world
+    readable.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as e:
+        if e.errno == errno.EEXIST:
+            # O_EXCL reports EEXIST for a symlink too, wherever it points, so
+            # look before blaming the user for a file that is really a trap.
+            try:
+                link = statmod.S_ISLNK(os.lstat(path).st_mode)
+            except OSError:
+                link = False
+            if link:
+                raise ValueError(
+                    "%s is a symlink; refusing to write the preimage through "
+                    "it" % path
+                )
+            raise ValueError(
+                "%s already exists; move it aside or name another with "
+                "--backup" % path
+            )
+        raise ValueError("cannot create %s: %s" % (path, os.strerror(e.errno)))
+    os.close(fd)
 
 
 def _remap(path, old, new):
@@ -1156,6 +1318,10 @@ class Applier(object):
         self.failed = 0
         self.checked = 0
         self.out_of_scope = 0
+        self.mismatched = 0
+        self.x_checked = 0
+        self.x_changed = 0
+        self.x_missing = 0
         self.lock = threading.Lock()
 
     def in_scope(self, path):
@@ -1194,13 +1360,23 @@ class Applier(object):
                     )
             return
 
-        # Whether this is a symlink has to come from the lstat, not from the
-        # manifest: if the path was replaced by a symlink after the scan,
-        # trusting the manifest would let the chmod below follow it and
-        # retarget another file. The manifest side still matters too - a
-        # symlink's recorded mode is a meaningless 0777, so never apply that
-        # to whatever occupies the path now.
-        is_link = statmod.S_ISLNK(st.st_mode) or r.typ == b"l"
+        # What is on disk has to be what the manifest describes. A recorded
+        # file that is now a directory would have the file's mode applied and
+        # lose its traversal bit; one that is now a symlink was the
+        # chmod-through-a-link hole. Ownership and timestamps belong to the
+        # old entry just as much as the mode does, so the record is skipped
+        # whole rather than partly applied to a different object.
+        disk_typ = _typechar(st.st_mode)
+        if disk_typ != r.typ:
+            with self.lock:
+                self.mismatched += 1
+                if self.opts.verbose or dry:
+                    sys.stdout.write(
+                        "%s\ttype %s in manifest, %s on disk; skipped\n"
+                        % (os.fsdecode(path), r.typ.decode(), disk_typ.decode())
+                    )
+            return
+        is_link = r.typ == b"l"
 
         diffs = []
 
@@ -1218,7 +1394,7 @@ class Applier(object):
             diffs.append("mode %04o -> %04o" % (statmod.S_IMODE(st.st_mode), r.mode))
             if not dry:
                 try:
-                    os.chmod(path, r.mode)
+                    _chmod_pinned(path, r.mode, st)
                 except OSError as e:
                     self._fail(path, "chmod", e)
                     return
@@ -1249,7 +1425,39 @@ class Applier(object):
         if not self.in_scope(x.path):
             return
         path = _remap(x.path, self.opts.old_root, self.opts.new_root)
-        if path is None or dry:
+        if path is None:
+            return
+
+        # A dry run used to return right here, which is what let
+        # "verify --xattrs" accept the flag and then check nothing at all.
+        # Read what is on disk and report the difference; only the write below
+        # is what a dry run skips.
+        try:
+            cur = os.getxattr(path, x.name, follow_symlinks=False)
+        except OSError as e:
+            if e.errno == errno.ENOENT:
+                return  # the path itself is gone; apply() has counted that
+            if e.errno not in (errno.ENODATA, errno.EOPNOTSUPP):
+                self._fail(path, "getxattr", e)
+                return
+            cur = None
+
+        with self.lock:
+            self.x_checked += 1
+            if cur == x.value:
+                return
+            if cur is None:
+                self.x_missing += 1
+            else:
+                self.x_changed += 1
+            if self.opts.verbose or dry:
+                sys.stdout.write(
+                    "%s\txattr %s %s\n"
+                    % (os.fsdecode(path), os.fsdecode(x.name),
+                       "missing" if cur is None else "differs")
+                )
+
+        if dry:
             return
         try:
             os.setxattr(path, x.name, x.value, follow_symlinks=False)
@@ -1266,6 +1474,12 @@ class Applier(object):
 
 
 def _run_apply(opts, dry, transform=None, type_filter=None):
+    if opts.mode and not dry and not _CAN_PIN_CHMOD:
+        sys.stderr.write(
+            "warning: no O_PATH or /proc here, so chmod cannot pin the inode "
+            "it inspected; a path swapped for a symlink at the wrong moment "
+            "could still be followed\n"
+        )
     app = Applier(opts)
     dirs = []
     xattrs = []
@@ -1330,16 +1544,30 @@ def _run_apply(opts, dry, transform=None, type_filter=None):
     scope = ""
     if app.out_of_scope:
         scope = ", %d outside scope" % app.out_of_scope
+    if app.mismatched:
+        scope += ", %d type mismatch" % app.mismatched
     sys.stderr.write(
         "%d entries checked, %s %d, %d missing%s, %d failed\n"
         % (app.checked, verb, app.changed, app.missing, scope, app.failed)
     )
+    if app.x_checked:
+        sys.stderr.write(
+            "%d xattrs checked, %s %d, %d missing\n"
+            % (app.x_checked, verb, app.x_changed, app.x_missing)
+        )
     if app.checked == 0 and app.missing == 0 and app.out_of_scope:
         sys.stderr.write(
             "warning: every manifest entry was filtered out - check --root/--subtree\n"
         )
     rc = 0
     if app.failed or dropped:
+        rc = 1
+    # For verify, drift is the whole finding, so it has to reach the exit
+    # status or the command is useless as an acceptance test. For restore a
+    # pending change is the point of running it, so it stays a success.
+    drifted = (app.changed or app.x_changed or app.x_missing
+               or app.mismatched)
+    if drifted and getattr(opts, "drift_is_error", False):
         rc = 1
     if app.missing and getattr(opts, "strict_missing", False):
         rc = 1
@@ -1357,6 +1585,7 @@ def cmd_restore(opts):
 def cmd_verify(opts):
     opts.dry_run = True
     opts.verbose = True
+    opts.drift_is_error = True
     return _run_apply(opts, dry=True)
 
 
@@ -1453,14 +1682,17 @@ def main(argv=None):
     m.add_argument("paths", nargs="+")
     m.add_argument("--owner", dest="owner_spec", default=None, metavar="USER[:GROUP]",
                    help="new owner; names or numeric ids, ':group' for group only")
-    m.add_argument("--mode", default=None, metavar="SPEC",
-                   help="octal (0644) or symbolic (g+w,o-rwx) mode for all entries")
+    mode_or_umask = m.add_mutually_exclusive_group()
+    mode_or_umask.add_argument("--mode", default=None, metavar="SPEC",
+                               help="octal (0644) or symbolic (g+w,o-rwx) "
+                                    "mode for all entries")
     m.add_argument("--file-mode", default=None, metavar="SPEC",
                    help="mode for non-directories only")
     m.add_argument("--dir-mode", default=None, metavar="SPEC",
                    help="mode for directories only")
-    m.add_argument("--umask", default=None, metavar="OCTAL",
-                   help="clear these bits from each entry's existing mode (e.g. 027)")
+    mode_or_umask.add_argument("--umask", default=None, metavar="OCTAL",
+                               help="clear these bits from each entry's "
+                                    "existing mode (e.g. 027)")
     m.add_argument("--type", choices=["f", "d", "l"], default=None,
                    help="only touch entries of this type")
     m.add_argument("-j", "--jobs", type=positive_jobs, default=8,
@@ -1472,8 +1704,7 @@ def main(argv=None):
                    help="write the pre-change manifest here (default: auto-named)")
     m.add_argument("--no-backup", action="store_true",
                    help="do not keep a pre-change manifest (change is irreversible)")
-    m.add_argument("--temp-manifest", default="/tmp/fswalk-modperms.mf",
-                   help=argparse.SUPPRESS)
+    m.add_argument("--temp-manifest", default=None, help=argparse.SUPPRESS)
     m.add_argument("-n", "--dry-run", action="store_true",
                    help="report what would change without changing it")
     m.add_argument("-v", "--verbose", action="store_true", help="print every change")

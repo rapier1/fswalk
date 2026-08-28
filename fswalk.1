@@ -1,5 +1,5 @@
 .\" Manpage for fswalk.
-.TH FSWALK 1 "2026-08-27" "fswalk 1.0" "User Commands"
+.TH FSWALK 1 "2026-08-28" "fswalk 1.0" "User Commands"
 .
 .SH NAME
 fswalk \- parallel filesystem walk, manifest, disk usage, and bulk metadata management
@@ -79,29 +79,44 @@ writes to standard output. Default
 .IR manifest.mf .
 .TP
 \fB\-j\fR, \fB\-\-jobs\fR \fIN\fR
-Worker threads. Default 8.
+Worker threads. Default 8. Must be at least 1.
 .TP
 \fB\-x\fR, \fB\-\-exclude\fR \fISUBSTRING\fR
 Skip directories whose path contains
 .IR SUBSTRING .
-May be repeated.
+May be repeated. The boundary directory itself is still recorded, so that a
+pruned subtree can be told apart from one that never existed; only its contents
+are skipped.
 .TP
 .B \-\-xdev
-Do not cross filesystem boundaries.
+Do not cross filesystem boundaries. As with
+.BR \-\-exclude ,
+the boundary directory is recorded and only its contents are skipped.
 .TP
 .B \-\-xattrs
 Also capture extended attributes and POSIX ACLs. Costs two extra syscalls per
 entry.
 .TP
 .BI \-\-done\-file " FILE"
-Record completed directories, enabling
+Record directories as they finish, enabling
 .BR \-\-resume .
+A directory is recorded only once it has been read all the way through, and the
+manifest is flushed first, so the done file can lag the manifest after a crash
+but never lead it. Each record carries the manifest offset it covers.
 .TP
 .BI \-\-error\-file " FILE"
 Write errors here instead of standard error.
 .TP
 .B \-\-resume
 Append to an existing manifest, skipping directories listed in the done file.
+Requires
+.BR \-\-done\-file :
+without one there is no record of what completed, so the whole tree would be
+walked again and appended to what is already there. The partial tail left by the
+interrupted run is trimmed from the manifest before appending, using the offsets
+in the done file, so a scan interrupted any number of times yields the same
+manifest as one that ran straight through. Directories that already finished are
+descended but not re\-stat'd.
 .TP
 .BR \-q ", " \-\-quiet
 Suppress progress output.
@@ -139,7 +154,12 @@ Sort by size, largest first.
 Hide directories smaller than this.
 .TP
 .BI \-\-user " UID"
-Only count files owned by this numeric uid.
+Only count files owned by this numeric uid. The directory tree is still reported
+in full: every directory appears, including ones holding nothing owned by that
+uid, which is what allows totals to roll up through directories owned by someone
+else. Combine with
+.B \-\-min\-size 1
+to hide the zero rows.
 .TP
 .B \-\-count\-links
 Count each hardlink separately, as
@@ -150,7 +170,8 @@ does, instead of counting the content once.
 .B fswalk ids
 .IR MANIFEST ...
 .PP
-Summarise allocated size and file count by uid and gid. IDs with no entry in
+Summarise allocated size and entry count by uid and gid. The count covers every
+manifest entry, directories and symlinks included, not only regular files. IDs with no entry in
 .BR passwd (5)
 or
 .BR group (5)
@@ -191,9 +212,19 @@ Always base64 values instead of decoding ACLs and text.
 .IR MANIFEST ...
 .PP
 Compare the live filesystem against a manifest and print every entry whose
-ownership, mode, or timestamps differ. Changes nothing. Accepts the same
-selection options as
-.BR restore .
+ownership, mode, or timestamps differ. Changes nothing. Exits 0 when nothing
+differs and 1 when something does, so it can be used directly as an acceptance
+test. Accepts the same selection options as
+.BR restore ,
+including
+.BR \-\-xattrs ,
+which compares recorded extended attributes and ACLs against the ones on disk
+and reports each as
+.I missing
+or
+.IR differs .
+Attributes present on disk but absent from the manifest are not reported, being
+an addition rather than drift.
 .
 .SS restore
 .B fswalk restore
@@ -206,6 +237,14 @@ Directories are applied deepest\-first, so a restrictive parent mode is never
 applied before its children have been touched. Only directory records are
 buffered, so memory use is proportional to the number of directories rather
 than the number of files.
+.PP
+An entry whose type on disk no longer matches the manifest, such as a recorded
+file that is now a directory or a symlink, is skipped whole and counted as
+.I "type mismatch"
+in the summary: the record describes a different object from the one now at that
+path, so its mode, ownership and timestamps are equally inapplicable.
+.B verify
+reports the same condition as drift.
 .TP
 .BR \-n ", " \-\-dry\-run
 Report what would change without changing it.
@@ -263,7 +302,7 @@ Do not restore mtime and atime.
 List manifest entries that no longer exist on disk.
 .TP
 \fB\-j\fR, \fB\-\-jobs\fR \fIN\fR
-Worker threads. Default 8.
+Worker threads. Default 8. Must be at least 1.
 .
 .SS modperms
 .B fswalk modperms
@@ -275,6 +314,15 @@ Before changing anything,
 .B modperms
 walks the tree and writes a pre\-image manifest, so any run can be undone with
 .BR "fswalk restore" .
+The pre\-image is created with
+.B O_EXCL
+and
+.B O_NOFOLLOW
+at mode 0600:
+.B modperms
+is normally run as root, so it will not follow a symlink planted at that path,
+will not overwrite a file already there, and does not leave a world\-readable
+inventory of the tree behind.
 .TP
 .BI \-\-owner " USER" [: GROUP ]
 New owner. Accepts names or numeric IDs, in any of
@@ -292,6 +340,19 @@ Mode for all entries. Octal
 .RI ( 0644 ", " 2755 )
 or chmod symbolic
 .RI ( g+w ", " o\-rwx ", " u=rwx,go=rx ", " a+rX ).
+Mutually exclusive with
+.BR \-\-umask .
+A clause with no
+.I who
+, such as
+.BR +w ,
+is rejected: to
+.BR chmod (1)
+it means "everyone, less the invoking shell's umask", which would make a
+tree\-wide run depend on ambient state that appears nowhere in the command line.
+Write
+.B a+w
+to mean everyone.
 .TP
 .BI \-\-file\-mode " SPEC"
 Mode for non\-directories only.
@@ -301,6 +362,8 @@ Mode for directories only.
 .TP
 .BI \-\-umask " OCTAL"
 Clear these bits from each entry's existing mode, rather than overwriting it.
+Mutually exclusive with
+.BR \-\-mode .
 .TP
 .BI \-\-type " f|d|l"
 Only touch entries of this type.
@@ -308,9 +371,12 @@ Only touch entries of this type.
 .BI \-\-backup " FILE"
 Write the pre\-image manifest here. Default
 .IR fswalk\-preimage\-<timestamp>.mf .
+Refused if the file already exists or is a symlink; choose another name.
 .TP
 .B \-\-no\-backup
-Do not keep a pre\-image manifest. The change becomes irreversible.
+Do not keep a pre\-image manifest. The change becomes irreversible. The apply
+phase still needs a manifest to read back, so one is written into a private
+temporary directory and removed afterwards.
 .TP
 .BR \-n ", " \-\-dry\-run
 Report what would change without changing it.
@@ -325,7 +391,7 @@ Skip directories whose path contains this substring.
 Do not cross filesystem boundaries.
 .TP
 \fB\-j\fR, \fB\-\-jobs\fR \fIN\fR
-Worker threads. Default 8.
+Worker threads. Default 8. Must be at least 1.
 .
 .SS errors
 .B fswalk errors
@@ -382,6 +448,15 @@ The path is the last field because filenames may legally contain spaces, tabs
 and newlines; splitting on the first N tabs leaves everything after them as the
 path. Paths are written as raw bytes, so filenames that are not valid UTF\-8
 round trip exactly.
+.PP
+Manifests from earlier versions, which have no
+.I atime
+column, are still readable. Records that will not parse are counted and reported
+rather than skipped silently, and the reading command exits 1; a corrupted
+manifest would otherwise give smaller numbers indistinguishable from correct
+ones. A final record with no trailing NUL is treated as truncated and dropped
+rather than used, since the path is the last field and a cut\-off one still
+parses into a wrong path.
 .
 .SH EXIT STATUS
 .TP
@@ -389,7 +464,11 @@ round trip exactly.
 Success.
 .TP
 .B 1
-Errors occurred during the operation, or entries were missing under
+Errors occurred during the operation: drift found by
+.BR verify ,
+unreadable or unparseable manifest records, a
+.B scan
+with no walkable roots, or entries missing under
 .BR \-\-strict\-missing .
 .TP
 .B 2
@@ -401,6 +480,15 @@ Scan a tree with 32 threads and a resumable done file:
 .RS 4
 .nf
 fswalk scan /data/projects \-o projects.mf \-\-done\-file projects.done \-j 32
+.fi
+.RE
+.PP
+Carry on after an interruption:
+.PP
+.RS 4
+.nf
+fswalk scan /data/projects \-o projects.mf \-\-done\-file projects.done \\
+       \-j 32 \-\-resume
 .fi
 .RE
 .PP
@@ -480,17 +568,27 @@ fswalk restore fswalk\-preimage\-1756304812.mf
 .RE
 .
 .SH CAVEATS
-A bare octal
-.B \-\-mode
-with no execute bits is refused, because applying it to directories would strip
-traversal permission and orphan the subtree. Use
+A mode that would leave directories with no execute bit is refused, because
+applying it would strip traversal permission and orphan the subtree. This covers
+a bare octal
+.RB ( "\-\-mode 0644" ),
+a symbolic mode
+.RB ( "\-\-mode a\-x" ),
+and a umask
+.RB ( "\-\-umask 111" )
+alike. Use
 .B \-\-file\-mode
 and
 .BR \-\-dir\-mode ,
-a symbolic mode using
-.BR X ,
+or a symbolic mode using
+.BR X .
+An explicit
+.B \-\-dir\-mode
+is never second\-guessed, and
+.B \-\-type f
 or
-.BR \-\-umask .
+.B \-\-type l
+skips the check since directories cannot be touched either way.
 .PP
 Setting ownership to another user requires root.
 .B restore
@@ -502,7 +600,25 @@ Permission bits cannot be set on symlinks; Linux has no
 .BR lchmod (3).
 Ownership can be, and is, using
 .BR lchown (2)
-semantics.
+semantics. Whether an entry is a symlink is decided by a fresh
+.BR lstat (2)
+when the change is applied rather than by the manifest, so a path swapped for a
+symlink after the scan is never chmod'd through to its target. The
+.BR chmod (2)
+is issued through an
+.B O_PATH
+/
+.B O_NOFOLLOW
+descriptor by way of
+.IR /proc/self/fd ,
+so it acts on the inode that was inspected rather than on whatever the path
+resolves to a moment later. Where
+.B O_PATH
+or
+.I /proc
+is unavailable this is reported and a plain
+.BR chmod (2)
+is used instead.
 .PP
 .B restore
 reapplies metadata to files that already exist. It does not create files,
