@@ -1535,10 +1535,8 @@ class Applier(object):
             with self.lock:
                 self.mismatched += 1
                 if self.opts.verbose or dry:
-                    sys.stdout.write(
-                        "%s\ttype %s in manifest, %s on disk; skipped\n"
-                        % (os.fsdecode(path), r.typ.decode(), disk_typ.decode())
-                    )
+                    self._say(path, b"type %s in manifest, %s on disk; skipped"
+                              % (r.typ, disk_typ))
             return
         is_link = r.typ == b"l"
 
@@ -1581,9 +1579,7 @@ class Applier(object):
             if diffs:
                 self.changed += 1
                 if self.opts.verbose or dry:
-                    sys.stdout.write(
-                        "%s\t%s\n" % (os.fsdecode(path), "; ".join(diffs))
-                    )
+                    self._say(path, "; ".join(diffs).encode())
 
     def apply_xattr(self, x, dry):
         if not self.in_scope(x.path):
@@ -1615,11 +1611,8 @@ class Applier(object):
             else:
                 self.x_changed += 1
             if self.opts.verbose or dry:
-                sys.stdout.write(
-                    "%s\txattr %s %s\n"
-                    % (os.fsdecode(path), os.fsdecode(x.name),
-                       "missing" if cur is None else "differs")
-                )
+                self._say(path, b"xattr %s %s"
+                          % (x.name, b"missing" if cur is None else b"differs"))
 
         if dry:
             return
@@ -1628,6 +1621,21 @@ class Applier(object):
         except OSError as e:
             if e.errno not in (errno.ENOENT, errno.EOPNOTSUPP):
                 self._fail(path, "setxattr", e)
+
+    def _say(self, path, msg):
+        """Report one path on stdout. Caller holds self.lock.
+
+        The path goes out as the raw bytes it was scanned as. Decoding it for
+        the text layer raised UnicodeEncodeError on a name that is not valid
+        UTF-8 whenever stdout was strict, which is the default under an
+        ordinary UTF-8 locale: the line vanished for a file, and for a
+        directory the exception escaped the main-thread loop and abandoned
+        the run with every shallower directory and every xattr untouched.
+        """
+        out = sys.stdout.buffer
+        out.write(path + b"\t" + msg + b"\n")
+        if sys.stdout.line_buffering:
+            out.flush()  # keep -v live on a terminal, as the text layer did
 
     def _fail(self, path, op, e):
         with self.lock:

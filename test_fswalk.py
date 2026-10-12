@@ -62,10 +62,15 @@ _spec.loader.exec_module(fsw)
 
 
 def run(*args, **kw):
-    """Run fswalk. Returns (returncode, stdout bytes, stderr bytes)."""
+    """Run fswalk. Returns (returncode, stdout bytes, stderr bytes).
+
+    env, if given, is added to the inherited environment rather than
+    replacing it.
+    """
+    env = dict(os.environ, **kw["env"]) if kw.get("env") else None
     p = subprocess.Popen([sys.executable, FSWALK] + [str(a) for a in args],
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         stdin=kw.get("stdin"))
+                         stdin=kw.get("stdin"), env=env)
     out, err = p.communicate(kw.get("input"))
     return p.returncode, out, err
 
@@ -112,6 +117,31 @@ def have_xattrs(where):
             os.unlink(probe)
         except OSError:
             pass
+
+
+# Names that have to survive every subcommand byte for byte: invalid UTF-8,
+# valid UTF-8 outside ASCII, carriage returns in the middle, at the end, and
+# ahead of a newline, backslashes that nothing may unescape, and names that
+# are all or partly spaces that nothing may trim.
+ODD_NAMES = (
+    b"bad\xff\xfeutf8",
+    b"r\xc3\xa9sum\xc3\xa9",        # resume with acute accents
+    b"\xe6\x96\x87\xe4\xbb\xb6",    # CJK, three bytes a character
+    b"cr\rmid",
+    b"trail\r",
+    b"crlf\r\nname",
+    b"\\",
+    b"\\\\",
+    b" ",
+    b"  ",
+    b" lead",
+    b"trail ",
+)
+
+# stdout that refuses anything it cannot encode. utf-8:strict is an ordinary
+# UTF-8 locale on Python 3.7+; ascii:strict is Python 3.6 under the C locale,
+# where even valid UTF-8 names do not encode.
+STRICT_STDOUT = ("utf-8:strict", "ascii:strict")
 
 
 def build_tree(base):
@@ -405,6 +435,13 @@ class ManifestParsingTests(unittest.TestCase):
         r = fsw._parse(self.rec(b"f", b"1", b"2", b"644", b"1", b"10", b"4096",
                                 b"11", b"12", b"66", b"77", odd))
         self.assertEqual(r.path, odd)
+
+    def test_path_may_contain_carriage_returns_and_non_ascii(self):
+        for odd in ODD_NAMES:
+            path = b"/x/" + odd + b"/" + odd
+            r = fsw._parse(self.rec(b"f", b"1", b"2", b"644", b"1", b"10",
+                                    b"4096", b"11", b"12", b"66", b"77", path))
+            self.assertEqual(r.path, path)
 
     def test_malformed_records_are_rejected(self):
         self.assertIsNone(fsw._parse(b"f\t1\t2"))
@@ -1562,6 +1599,181 @@ class XattrRestoreTests(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(os.getxattr(self.f, "user.keep"), b"value")
         self.assertEqual(run("verify", "--xattrs", "--no-times", self.mf)[0], 0)
+
+
+class OddNameTests(unittest.TestCase):
+    """Non-ASCII names and embedded carriage returns, end to end.
+
+    Every odd name is both a directory and a file inside it, so each one
+    reaches the worker threads (files) and the main-thread directory pass,
+    which is where an exception used to abandon the run. Each command runs
+    under every STRICT_STDOUT setting, since a forgiving stdout hides the
+    failure.
+    """
+
+    FMODE, DMODE = 0o640, 0o750
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fswalk-oddname-")
+        self.tree = os.path.join(self.tmp, "tree")
+        self.root = os.fsencode(self.tree)
+        os.makedirs(self.tree)
+        self.dirs, self.files = [], []
+        for odd in ODD_NAMES:
+            d = os.path.join(self.root, odd)
+            f = os.path.join(d, odd)
+            os.mkdir(d)
+            with open(f, "wb") as fh:
+                fh.write(b"x")
+            os.chmod(f, self.FMODE)
+            os.chmod(d, self.DMODE)
+            self.dirs.append(d)
+            self.files.append(f)
+        self.mf = os.path.join(self.tmp, "m.mf")
+        rc, _, err = run("scan", self.tree, "-o", self.mf, "-q")
+        assert rc == 0, err
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def drift(self):
+        for f in self.files:
+            os.chmod(f, 0o777)
+        for d in self.dirs:
+            os.chmod(d, 0o700)
+
+    def modes(self):
+        return [stat.S_IMODE(os.lstat(p).st_mode)
+                for p in self.files + self.dirs]
+
+    def assertClean(self, err):
+        self.assertNotIn(b"Traceback", err)
+        self.assertNotIn(b"worker error", err)
+
+    def assertReported(self, out, tail_f, tail_d):
+        for f in self.files:
+            self.assertIn(f + b"\t" + tail_f + b"\n", out)
+        for d in self.dirs:
+            self.assertIn(d + b"\t" + tail_d + b"\n", out)
+
+    def test_scan_records_every_name_exactly(self):
+        got = paths_in(read(self.mf))
+        for p in self.dirs + self.files:
+            self.assertIn(p, got)
+        self.assertEqual(len(got), 1 + len(self.dirs) + len(self.files))
+
+    def test_verify_untouched_tree(self):
+        for enc in STRICT_STDOUT:
+            with self.subTest(enc=enc):
+                rc, out, err = run("verify", "--no-times", self.mf,
+                                   env={"PYTHONIOENCODING": enc})
+                self.assertClean(err)
+                self.assertEqual(rc, 0, err)
+                self.assertIn(b"would change 0", err)
+
+    def test_verify_reports_drift_on_every_name(self):
+        self.drift()
+        for enc in STRICT_STDOUT:
+            with self.subTest(enc=enc):
+                rc, out, err = run("verify", "--no-times", self.mf,
+                                   env={"PYTHONIOENCODING": enc})
+                self.assertClean(err)
+                self.assertEqual(rc, 1, err)
+                self.assertReported(out, b"mode 0777 -> 0640",
+                                    b"mode 0700 -> 0750")
+                self.assertIn(b"would change %d" % (2 * len(ODD_NAMES)), err)
+
+    def test_restore_dry_run_reports_every_name(self):
+        self.drift()
+        before = self.modes()
+        for enc in STRICT_STDOUT:
+            with self.subTest(enc=enc):
+                rc, out, err = run("restore", "--no-owner", "--no-times",
+                                   "-n", self.mf,
+                                   env={"PYTHONIOENCODING": enc})
+                self.assertClean(err)
+                self.assertEqual(rc, 0, err)
+                self.assertReported(out, b"mode 0777 -> 0640",
+                                    b"mode 0700 -> 0750")
+                self.assertEqual(self.modes(), before)
+
+    def test_restore_verbose_finishes_the_whole_tree(self):
+        for enc in STRICT_STDOUT:
+            with self.subTest(enc=enc):
+                self.drift()
+                rc, out, err = run("restore", "--no-owner", "--no-times",
+                                   "-v", self.mf,
+                                   env={"PYTHONIOENCODING": enc})
+                self.assertClean(err)
+                self.assertEqual(rc, 0, err)
+                self.assertReported(out, b"mode 0777 -> 0640",
+                                    b"mode 0700 -> 0750")
+                self.assertEqual(
+                    self.modes(),
+                    [self.FMODE] * len(self.files)
+                    + [self.DMODE] * len(self.dirs))
+                self.assertEqual(run("verify", "--no-times", self.mf)[0], 0)
+
+    def test_modperms_reports_and_applies_every_name(self):
+        for enc in STRICT_STDOUT:
+            with self.subTest(enc=enc):
+                for f in self.files:
+                    os.chmod(f, self.FMODE)
+                for d in self.dirs:
+                    os.chmod(d, self.DMODE)
+                env = {"PYTHONIOENCODING": enc}
+                rc, out, err = run("modperms", "--mode", "g+w", "-n", "-q",
+                                   "--no-backup", self.tree, env=env)
+                self.assertClean(err)
+                self.assertEqual(rc, 0, err)
+                self.assertReported(out, b"mode 0640 -> 0660",
+                                    b"mode 0750 -> 0770")
+                self.assertEqual(
+                    self.modes(),
+                    [self.FMODE] * len(self.files)
+                    + [self.DMODE] * len(self.dirs))
+                rc, out, err = run("modperms", "--mode", "g+w", "-v", "-q",
+                                   "--no-backup", self.tree, env=env)
+                self.assertClean(err)
+                self.assertEqual(rc, 0, err)
+                self.assertReported(out, b"mode 0640 -> 0660",
+                                    b"mode 0750 -> 0770")
+                self.assertEqual(
+                    self.modes(),
+                    [0o660] * len(self.files) + [0o770] * len(self.dirs))
+
+    def test_type_mismatch_is_reported_by_name(self):
+        for f in self.files:
+            os.unlink(f)
+            os.mkdir(f, 0o755)
+        for enc in STRICT_STDOUT:
+            with self.subTest(enc=enc):
+                rc, out, err = run("verify", "--no-times", self.mf,
+                                   env={"PYTHONIOENCODING": enc})
+                self.assertClean(err)
+                self.assertEqual(rc, 1, err)
+                for f in self.files:
+                    self.assertIn(
+                        f + b"\ttype f in manifest, d on disk; skipped\n", out)
+
+    @unittest.skipUnless(have_xattrs(tempfile.gettempdir()),
+                         "no xattr support")
+    def test_xattr_drift_is_reported_by_name(self):
+        for f in self.files:
+            os.setxattr(f, b"user.odd\xff", b"v")
+        xmf = os.path.join(self.tmp, "x.mf")
+        rc, _, err = run("scan", self.tree, "-o", xmf, "-q", "--xattrs")
+        self.assertEqual(rc, 0, err)
+        for f in self.files:
+            os.removexattr(f, b"user.odd\xff")
+        for enc in STRICT_STDOUT:
+            with self.subTest(enc=enc):
+                rc, out, err = run("verify", "--xattrs", "--no-times", xmf,
+                                   env={"PYTHONIOENCODING": enc})
+                self.assertClean(err)
+                self.assertEqual(rc, 1, err)
+                for f in self.files:
+                    self.assertIn(f + b"\txattr user.odd\xff missing\n", out)
 
 
 if __name__ == "__main__":
