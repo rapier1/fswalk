@@ -425,6 +425,15 @@ def load_done(path):
     if not chunks:
         return done, None
     versioned = chunks[0] == DONE_MAGIC
+    if not versioned and chunks[0].count(FLD_SEP) >= NFIELDS - 2:
+        # A legacy done file holds bare paths. Ten or more tabs in the first
+        # record means this is a manifest, and using it would load every
+        # record as a "completed directory" and then append to it.
+        sys.stderr.write(
+            "%s looks like a manifest, not a done file; refusing to use it\n"
+            % path
+        )
+        sys.exit(2)
     offset = 0
     for chunk in chunks:
         if chunk == DONE_MAGIC:
@@ -503,6 +512,16 @@ def cmd_scan(opts):
 
     skip = set()
     trim_to = None
+    # Every scan written to a real file is resumable by default: the done
+    # file is the only record of which directories were read to completion.
+    if (not opts.done_file and opts.output != "-"
+            and not getattr(opts, "no_done_file", False)):
+        opts.done_file = opts.output + ".done"
+    if (opts.done_file and opts.output != "-"
+            and os.path.abspath(opts.done_file)
+            == os.path.abspath(opts.output)):
+        sys.stderr.write("--done-file and -o name the same file\n")
+        return 2
     if opts.resume:
         if not opts.done_file:
             sys.stderr.write(
@@ -512,10 +531,13 @@ def cmd_scan(opts):
             )
             return 2
         if not os.path.exists(opts.done_file):
+            # Carrying on here would walk the whole tree again and append
+            # it to the existing manifest, duplicating every record.
             sys.stderr.write(
-                "resume: no done file at %s, so nothing is skipped\n"
-                % opts.done_file
+                "resume: no done file at %s; cannot tell what finished. "
+                "Rerun without --resume.\n" % opts.done_file
             )
+            return 2
         skip, trim_to = load_done(opts.done_file)
         if skip:
             sys.stderr.write("resume: skipping %d completed directories\n" % len(skip))
